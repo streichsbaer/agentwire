@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""Read local agent sessions, or run this same reader on a Mac over SSH."""
+
+import argparse
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+
+def roots():
+    home = Path.home()
+    codex = Path(os.environ.get("CODEX_HOME", home / ".codex")).expanduser()
+    claude = Path(os.environ.get("CLAUDE_CONFIG_DIR", home / ".claude")).expanduser()
+    return {
+        "claude": [claude / "projects"],
+        "codex": [codex / "sessions", codex / "archived_sessions"],
+        "pi": [home / ".pi" / "agent" / "sessions"],
+    }
+
+
+def rows(path):
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            try:
+                value = json.loads(line)
+            except json.JSONDecodeError:  # A running writer may leave a partial last line.
+                continue
+            if isinstance(value, dict):
+                yield value
+
+
+def identify(path):
+    try:
+        first = next(rows(path))
+    except (OSError, StopIteration):
+        return None
+    if first.get("type") == "session_meta":
+        payload = first.get("payload") or {}
+        return {"platform": "codex", "id": payload.get("id"), "cwd": payload.get("cwd")}
+    if first.get("type") == "session":
+        return {"platform": "pi", "id": first.get("id"), "cwd": first.get("cwd")}
+    if first.get("type") in ("user", "assistant", "queue-operation", "summary", "file-history-snapshot") or "sessionId" in first:
+        return {"platform": "claude", "id": path.stem, "cwd": None}
+    return None
+
+
+def files(platform="all", include_all=False):
+    for name, dirs in roots().items():
+        if platform not in ("all", name):
+            continue
+        for root in dirs:
+            if not root.is_dir():
+                continue
+            for folder, _, names in os.walk(root):
+                if name == "claude" and not include_all and Path(folder).name == "subagents":
+                    continue
+                for filename in names:
+                    if filename.endswith(".jsonl"):
+                        yield Path(folder) / filename
+
+
+def managed_pi():
+    registry = Path.home() / ".pi" / "agent" / "pi-mesh" / "registry.jsonl"
+    if not registry.is_file():
+        return {}
+    active = {}
+    for event in rows(registry):
+        if event.get("type") == "delete":
+            active.pop(event.get("meshId"), None)
+        elif event.get("type") == "upsert":
+            record = event.get("record") or {}
+            if record.get("meshId"):
+                active[record["meshId"]] = record
+    return active
+
+
+def session(path):
+    info = identify(path)
+    if not info or not info.get("id"):
+        return None
+    info["path"] = str(path)
+    info["updated"] = path.stat().st_mtime
+    return info
+
+
+def split_spec(spec, platform):
+    if spec.startswith("codex://threads/"):
+        if platform not in ("all", "codex"):
+            raise ValueError("Session link and --platform disagree")
+        spec = spec[len("codex://threads/"):].split("?", 1)[0]
+        if not spec:
+            raise ValueError("Codex task link has no ID")
+        return spec, "codex"
+    prefix, separator, remainder = spec.partition(":")
+    if separator and prefix in roots():
+        if platform not in ("all", prefix):
+            raise ValueError("Session prefix and --platform disagree")
+        return remainder, prefix
+    return spec, platform
+
+
+def resolve(spec, platform="all"):
+    spec, platform = split_spec(spec, platform)
+    direct = Path(spec).expanduser()
+    if direct.is_file():
+        info = session(direct.resolve())
+        if info and platform in ("all", info["platform"]):
+            return info
+        raise ValueError("Not a supported session file: " + spec)
+    if platform in ("all", "pi"):
+        record = managed_pi().get(spec)
+        if record and record.get("sessionFile"):
+            path = Path(record["sessionFile"])
+            if path.is_file():
+                info = session(path)
+                if info:
+                    info["managed_id"] = spec
+                    return info
+    matches = []
+    for path in files(platform, include_all=True):
+        if spec not in path.name:
+            continue
+        info = session(path)
+        if info and (info["id"] == spec or path.stem == spec):
+            matches.append(info)
+    if not matches:
+        raise ValueError("No session found for exact ID or path: " + spec)
+    if len(matches) > 1:
+        if all(item["platform"] == "codex" and item["id"] == spec for item in matches):
+            matches.sort(key=lambda item: item["updated"])
+            latest = matches[-1]
+            latest["paths"] = [item["path"] for item in matches]
+            return latest
+        raise ValueError("Ambiguous ID; use a path or --platform: " + spec)
+    return matches[0]
+
+
+def text_parts(content, kinds=("text", "input_text", "output_text", "Text")):
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    return "\n\n".join(part.get("text", "") for part in content
+                     if isinstance(part, dict) and part.get("type") in kinds and isinstance(part.get("text"), str))
+
+
+def add(items, role, text, timestamp=None, name=None):
+    if text:
+        item = {"role": role, "text": text}
+        if timestamp:
+            item["timestamp"] = timestamp
+        if name:
+            item["name"] = name
+        items.append(item)
+
+
+def claude_messages(path, show_tools):
+    out = []
+    for row in rows(path):
+        role = row.get("type")
+        if role not in ("user", "assistant"):
+            continue
+        message = row.get("message") or {}
+        content = message.get("content")
+        add(out, role, text_parts(content, ("text",)), row.get("timestamp"))
+        if show_tools and isinstance(content, list):
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "tool_use":
+                    add(out, "tool_call", json.dumps(block.get("input", {}), ensure_ascii=False), row.get("timestamp"), block.get("name"))
+                elif block.get("type") == "tool_result":
+                    add(out, "tool_result", text_parts(block.get("content")), row.get("timestamp"))
+    return out
+
+
+def codex_messages(path, show_tools):
+    out = []
+    raw = Counter()
+    for row in rows(path):
+        payload = row.get("payload") or {}
+        if row.get("type") == "response_item" and payload.get("type") == "message" and payload.get("role") in ("user", "assistant"):
+            content = text_parts(payload.get("content"))
+            if content:
+                raw[(payload["role"], content)] += 1
+    for row in rows(path):
+        payload = row.get("payload") or {}
+        typ = row.get("type")
+        role = None
+        content = None
+        name = None
+        if typ == "response_item":
+            if payload.get("type") == "message" and payload.get("role") in ("user", "assistant"):
+                role = payload["role"]
+                content = text_parts(payload.get("content"))
+            elif show_tools and payload.get("type") in ("function_call", "custom_tool_call"):
+                role, name = "tool_call", payload.get("name")
+                content = payload.get("arguments") or payload.get("input")
+            elif show_tools and payload.get("type") in ("function_call_output", "custom_tool_call_output"):
+                role, name = "tool_result", payload.get("call_id")
+                content = payload.get("output")
+        elif typ == "event_msg" and payload.get("type") == "item_completed":
+            item = payload.get("item") or {}
+            if item.get("type") in ("UserMessage", "AgentMessage"):
+                role = "user" if item["type"] == "UserMessage" else "assistant"
+                content = text_parts(item.get("content"))
+        if role and content:
+            if not isinstance(content, str):
+                content = json.dumps(content, ensure_ascii=False)
+            key = (role, content)
+            if typ == "event_msg" and raw[key]:
+                raw[key] -= 1
+                continue
+            add(out, role, content, row.get("timestamp"), name)
+    return out
+
+
+def pi_messages(path, show_tools):
+    entries = list(rows(path))
+    by_id = {row["id"]: row for row in entries if row.get("id")}
+    leaf = next((row for row in reversed(entries) if row.get("id")), None)
+    active = set()
+    while leaf and leaf.get("id") and leaf["id"] not in active:
+        active.add(leaf["id"])
+        leaf = by_id.get(leaf.get("parentId"))
+    out = []
+    for row in entries:
+        if row.get("type") != "message" or (active and row.get("id") not in active):
+            continue
+        message = row.get("message") or {}
+        role = message.get("role")
+        if role in ("user", "assistant"):
+            add(out, role, text_parts(message.get("content"), ("text",)), row.get("timestamp"))
+            if show_tools and isinstance(message.get("content"), list):
+                for block in message["content"]:
+                    if isinstance(block, dict) and block.get("type") == "toolCall":
+                        add(out, "tool_call", json.dumps(block.get("arguments", {}), ensure_ascii=False), row.get("timestamp"), block.get("name"))
+        elif role == "toolResult" and show_tools:
+            add(out, "tool_result", text_parts(message.get("content")), row.get("timestamp"), message.get("toolName"))
+    return out
+
+
+def read_session(info, show_tools, all_rollouts=False):
+    path = Path(info["path"])
+    if info["platform"] == "codex" and all_rollouts and info.get("paths"):
+        return [message for item in info["paths"] for message in codex_messages(Path(item), show_tools)]
+    return {"claude": claude_messages, "codex": codex_messages, "pi": pi_messages}[info["platform"]](path, show_tools)
+
+
+def do_list(args):
+    candidates = sorted(files(args.platform, args.all), key=lambda path: path.stat().st_mtime, reverse=True)
+    found = []
+    seen = set()
+    for path in candidates:
+        info = session(path)
+        if info and (info["platform"], info["id"]) not in seen:
+            found.append(info)
+            seen.add((info["platform"], info["id"]))
+        if len(found) >= args.limit:
+            break
+    if args.json:
+        print(json.dumps(found, ensure_ascii=False, indent=2))
+    else:
+        for item in found:
+            print("{platform}:{id}  {path}".format(**item))
+
+
+def do_read(args):
+    info = resolve(args.session, args.platform)
+    messages = read_session(info, args.tools, args.all)
+    if not args.all:
+        conversation = [index for index, item in enumerate(messages) if item["role"] in ("user", "assistant")]
+        if len(conversation) > args.last:
+            messages = messages[conversation[-args.last]:]
+    if args.json:
+        print(json.dumps({"session": info, "messages": messages}, ensure_ascii=False, indent=2))
+    else:
+        print("# {platform}:{id}  {path}".format(**info))
+        for item in messages:
+            print("\n## " + item["role"] + (" · " + item["name"] if item.get("name") else ""))
+            print(item["text"])
+
+
+def do_send(args):
+    spec, platform = split_spec(args.session, args.platform)
+    if platform in ("all", "pi") and spec in managed_pi():
+        info = {"platform": "pi", "managed_id": spec}
+    else:
+        info = resolve(args.session, args.platform)
+    message = args.message or ""
+    if not message and not sys.stdin.isatty():
+        message = sys.stdin.read()
+    if not message.strip():
+        raise ValueError("Supply a message argument or pipe one on stdin")
+    if info["platform"] == "claude":
+        raise ValueError("Claude Code has no verified CLI delivery path into a running session")
+    if info["platform"] == "codex":
+        if args.delivery not in (None, "queue"):
+            raise ValueError("Codex CLI exposes queue only; steering requires an app-server client")
+        command = ["codex", "queue", "--thread", info["id"], "--message", message]
+    else:
+        managed_id = info.get("managed_id")
+        if not managed_id:
+            for ident, record in managed_pi().items():
+                if record.get("rawSessionId") == info["id"] or record.get("sessionFile") == info["path"]:
+                    managed_id = ident
+                    break
+        if not managed_id:
+            raise ValueError("Pi session is readable but unmanaged; close its TUI and attach it with pi-mesh first")
+        command = ["pi-mesh", "send", managed_id, message]
+        if args.delivery:
+            command += ["--delivery", "follow-up" if args.delivery == "queue" else args.delivery]
+    if not shutil.which(command[0]):
+        raise ValueError(command[0] + " is not installed on this machine")
+    result = subprocess.run(command, check=False)
+    if result.returncode:
+        raise ValueError(command[0] + " send failed (exit {})".format(result.returncode))
+
+
+def parser():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--host", help="SSH host alias; Python 3 is required there, no install needed")
+    commands = cli.add_subparsers(dest="command", required=True)
+    listing = commands.add_parser("list", help="List recent local or remote sessions")
+    listing.add_argument("--platform", choices=("all", "claude", "codex", "pi"), default="all")
+    listing.add_argument("--limit", type=int, default=20)
+    listing.add_argument("--all", action="store_true", help="Include Claude subagents")
+    listing.add_argument("--json", action="store_true")
+    reading = commands.add_parser("read", help="Read one exact session ID or JSONL path")
+    reading.add_argument("session")
+    reading.add_argument("--platform", choices=("all", "claude", "codex", "pi"), default="all")
+    reading.add_argument("--last", type=int, default=10)
+    reading.add_argument("--all", action="store_true", help="Show the whole session")
+    reading.add_argument("--tools", action="store_true", help="Include tool calls and results")
+    reading.add_argument("--json", action="store_true")
+    sending = commands.add_parser("send", help="Send to Codex or a managed Pi session")
+    sending.add_argument("session")
+    sending.add_argument("message", nargs="?")
+    sending.add_argument("--platform", choices=("all", "claude", "codex", "pi"), default="all")
+    sending.add_argument("--delivery", choices=("auto", "queue", "steer", "prompt"),
+                         help="Codex: queue; Pi: auto, queue (follow-up), steer, or prompt")
+    return cli
+
+
+def run_remote(host, args):
+    if host.startswith("-"):
+        raise ValueError("SSH host must be a host or ~/.ssh/config alias")
+    source = Path(__file__).read_text(encoding="utf-8")
+    payload = "import json\n_REMOTE_ARGS = json.loads(" + repr(json.dumps(vars(args))) + ")\n" + source
+    result = subprocess.run(["ssh", "-T", host, "python3 -"], input=payload, text=True, check=False)
+    return result.returncode
+
+
+def main():
+    args = parser().parse_args()
+    if args.command == "list" and args.limit < 1:
+        raise ValueError("--limit must be positive")
+    if args.command == "read" and args.last < 1:
+        raise ValueError("--last must be positive")
+    if args.command == "send" and not args.message and not sys.stdin.isatty():
+        args.message = sys.stdin.read()
+    if args.host:
+        host = args.host
+        args.host = None
+        return run_remote(host, args)
+    if args.command == "list":
+        do_list(args)
+    elif args.command == "read":
+        do_read(args)
+    elif args.command == "send":
+        do_send(args)
+    return 0
+
+
+def remote_main():
+    args = argparse.Namespace(**_REMOTE_ARGS)
+    if args.command == "list":
+        do_list(args)
+    elif args.command == "read":
+        do_read(args)
+    else:
+        do_send(args)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main() if "_REMOTE_ARGS" not in globals() else remote_main())
+    except (OSError, ValueError) as error:
+        print("agentwire: " + str(error), file=sys.stderr)
+        sys.exit(1)
