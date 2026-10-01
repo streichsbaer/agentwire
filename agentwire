@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -87,6 +88,91 @@ def session(path):
     return info
 
 
+def timestamp_text(timestamp):
+    return datetime.fromtimestamp(timestamp, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def desktop_activity(record, path):
+    activity = record.get("lastActivityAt")  # Desktop stores milliseconds since epoch.
+    if isinstance(activity, (int, float)) and not isinstance(activity, bool) and activity >= 0:
+        try:
+            updated = activity / 1000
+            return updated, timestamp_text(updated), "lastActivityAt"
+        except (OverflowError, OSError, ValueError):
+            pass
+    updated = path.stat().st_mtime
+    return updated, timestamp_text(updated), "metadata_mtime"
+
+
+def claude_desktop_sessions():
+    """Read only identity/lineage fields; never expose embedded app instructions."""
+    root = Path(os.environ.get("CLAUDE_DESKTOP_SESSIONS_DIR",
+                Path.home() / "Library/Application Support/Claude/claude-code-sessions")).expanduser()
+    if not root.is_dir():
+        return []
+    found = []
+    for path in sorted(root.rglob("*.json")):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue  # The app can be in the middle of writing metadata.
+        if not isinstance(record, dict) or not isinstance(record.get("sessionId"), str):
+            continue
+        current = record.get("cliSessionId")
+        if not isinstance(current, str) or not current:
+            continue
+        try:
+            updated, updated_at, updated_source = desktop_activity(record, path)
+        except OSError:
+            continue  # The app may remove a session during discovery.
+        prior = record.get("priorCliSessionIds")
+        ids = [value for value in prior if isinstance(value, str) and value] if isinstance(prior, list) else []
+        edges = []
+        raw_edges = record.get("rewindEdges")
+        for edge in raw_edges if isinstance(raw_edges, list) else []:
+            if not isinstance(edge, dict) or not all(isinstance(edge.get(k), str) and edge[k] for k in ("parent", "child")):
+                continue
+            edges.append({k: edge[k] for k in ("parent", "child", "forkPoint", "at") if k in edge})
+            ids.extend((edge["parent"], edge["child"]))
+        ids.append(current)
+        found.append({"platform": "claude", "id": record["sessionId"],
+                      "current_id": current, "transcript_ids": list(dict.fromkeys(ids)),
+                      "rewind_edges": edges, "title": record.get("title"),
+                      "cwd": record.get("cwd"), "archived": record.get("isArchived", False),
+                      "updated": updated, "updated_at": updated_at, "updated_source": updated_source,
+                      "metadata_path": str(path), "evidence": "claude_desktop_metadata"})
+    return found
+
+
+def desktop_match(spec, platform="all"):
+    ident, platform = split_spec(spec, platform)
+    if platform not in ("all", "claude"):
+        raise ValueError("Desktop lineage lookup supports Claude only")
+    direct = Path(ident).expanduser()
+    if direct.is_file():
+        info = session(direct)
+        if not info or info["platform"] != "claude":
+            raise ValueError("Desktop lineage lookup requires a Claude transcript")
+        ident = info["id"]
+    matches = [item for item in claude_desktop_sessions()
+               if ident == item["id"] or ident in item["transcript_ids"]]
+    if not matches:
+        raise ValueError("Current Claude conversation is unknown; no Desktop metadata for: " + ident)
+    if len(matches) != 1:
+        raise ValueError("Ambiguous Desktop conversation; use one of: " +
+                         ", ".join("claude:" + item["id"] for item in matches))
+    return matches[0]
+
+
+def resolve_current(spec, platform="all"):
+    desktop = desktop_match(spec, platform)
+    info = resolve("claude:" + desktop["current_id"], "claude")
+    info.update({"requested": spec, "conversation_id": desktop["id"],
+                 "title": desktop["title"], "cwd": desktop["cwd"],
+                 "lineage": desktop})
+    return info
+
+
 def split_spec(spec, platform):
     if spec.startswith("codex://threads/"):
         if platform not in ("all", "codex"):
@@ -160,9 +246,49 @@ def add(items, role, text, timestamp=None, name=None):
 
 def claude_messages(path, show_tools):
     out = []
-    for row in rows(path):
+    entries = list(rows(path))
+    linked = [row for row in entries if isinstance(row.get("uuid"), str)
+              and row.get("type") in ("user", "assistant", "progress", "system", "attachment")]
+    # An explicitly selected subagent file is itself a readable conversation.
+    main_messages = [row for row in entries if row.get("type") in ("user", "assistant")
+                     and not any(row.get(key) for key in ("isSidechain", "teamName", "isMeta"))]
+    include_sidechain = not main_messages
+    if linked:
+        if any(row.get("parentUuid") is not None and not isinstance(row["parentUuid"], str) for row in linked):
+            raise ValueError("Invalid Claude transcript parentUuid: " + str(path))
+        by_id = {row["uuid"]: row for row in linked}
+        parents = {row.get("parentUuid") for row in linked if isinstance(row.get("parentUuid"), str)}
+        leaves = []
+        for row in linked:
+            if row["uuid"] in parents:
+                continue
+            seen = set()
+            while row and row["uuid"] not in seen:
+                seen.add(row["uuid"])
+                if (row.get("type") in ("user", "assistant") and not row.get("isMeta")
+                        and (include_sidechain or not any(row.get(key) for key in ("isSidechain", "teamName")))):
+                    leaves.append(row)
+                    break
+                row = by_id.get(row.get("parentUuid"))
+        positions = {row["uuid"]: i for i, row in enumerate(linked)}
+        leaf = max(leaves, key=lambda row: positions[row["uuid"]]) if leaves else None
+        if leaf is None and any(row.get("type") in ("user", "assistant") and not row.get("isMeta")
+                                for row in linked):
+            raise ValueError("No main conversation leaf in Claude transcript: " + str(path))
+        chain = []
+        seen = set()
+        while leaf and leaf["uuid"] not in seen:
+            seen.add(leaf["uuid"])
+            chain.append(leaf)
+            # logicalParentUuid crosses compaction; following it duplicates history.
+            leaf = by_id.get(leaf.get("parentUuid"))
+        if leaf:
+            raise ValueError("Cycle in Claude transcript parent links: " + str(path))
+        entries = list(reversed(chain))
+    for row in entries:
         role = row.get("type")
-        if role not in ("user", "assistant"):
+        if (role not in ("user", "assistant") or row.get("isMeta")
+                or (not include_sidechain and any(row.get(key) for key in ("isSidechain", "teamName")))):
             continue
         message = row.get("message") or {}
         content = message.get("content")
@@ -252,7 +378,23 @@ def read_session(info, show_tools, all_rollouts=False):
 
 
 def do_list(args):
-    candidates = sorted(files(args.platform, args.all), key=lambda path: path.stat().st_mtime, reverse=True)
+    if args.desktop:
+        if args.platform not in ("all", "claude"):
+            raise ValueError("--desktop supports Claude only")
+        found = claude_desktop_sessions()
+        found.sort(key=lambda item: (-item["updated"], item["id"], item["metadata_path"]))
+        more = len(found) > args.offset + args.limit
+        found = found[args.offset:args.offset + args.limit]
+        if args.json:
+            print(json.dumps(found, ensure_ascii=False, indent=2))
+        else:
+            for item in found:
+                source = " (metadata mtime)" if item["updated_source"] == "metadata_mtime" else ""
+                print("{updated_at}{source}  claude:{id}  current=claude:{current_id}  {title}".format(source=source, **item))
+            if more:
+                print("# More results: use --offset {} --limit {}".format(args.offset + args.limit, args.limit))
+        return
+    candidates = sorted(files(args.platform, args.all), key=lambda path: (-path.stat().st_mtime, str(path)))
     found = []
     seen = set()
     for path in candidates:
@@ -260,17 +402,24 @@ def do_list(args):
         if info and (info["platform"], info["id"]) not in seen:
             found.append(info)
             seen.add((info["platform"], info["id"]))
-        if len(found) >= args.limit:
+        if len(found) > args.offset + args.limit:
             break
+    more = len(found) > args.offset + args.limit
+    found = found[args.offset:args.offset + args.limit]
     if args.json:
         print(json.dumps(found, ensure_ascii=False, indent=2))
     else:
         for item in found:
-            print("{platform}:{id}  {path}".format(**item))
+            print("{updated_at}  {platform}:{id}  {path}".format(updated_at=timestamp_text(item["updated"]), **item))
+        if more:
+            print("# More results: use --offset {} --limit {}".format(args.offset + args.limit, args.limit))
 
 
 def do_read(args):
-    info = resolve(args.session, args.platform)
+    ident, platform = split_spec(args.session, args.platform)
+    info = (resolve_current(args.session, args.platform)
+            if args.current or (platform in ("all", "claude") and ident.startswith("local_"))
+            else resolve(args.session, args.platform))
     messages = read_session(info, args.tools, args.all)
     if not args.all:
         conversation = [index for index, item in enumerate(messages) if item["role"] in ("user", "assistant")]
@@ -280,9 +429,23 @@ def do_read(args):
         print(json.dumps({"session": info, "messages": messages}, ensure_ascii=False, indent=2))
     else:
         print("# {platform}:{id}  {path}".format(**info))
+        if info.get("conversation_id"):
+            print("# conversation: " + info["conversation_id"] + "  requested: " + info["requested"])
         for item in messages:
             print("\n## " + item["role"] + (" · " + item["name"] if item.get("name") else ""))
             print(item["text"])
+
+
+def do_lineage(args):
+    desktop = desktop_match(args.session, args.platform)
+    if args.json:
+        print(json.dumps(desktop, ensure_ascii=False, indent=2))
+    else:
+        print("# claude:{id}  {title}\n# current: claude:{current_id}".format(**desktop))
+        for edge in desktop["rewind_edges"]:
+            print("{parent} -> {child}  fork={fork}".format(
+                parent=edge["parent"], child=edge["child"], fork=edge.get("forkPoint", "unknown")))
+        print("# transcripts: " + ", ".join(desktop["transcript_ids"]))
 
 
 def do_send(args):
@@ -328,8 +491,10 @@ def parser():
     listing = commands.add_parser("list", help="List recent local or remote sessions")
     listing.add_argument("--platform", choices=("all", "claude", "codex", "pi"), default="all")
     listing.add_argument("--limit", type=int, default=20)
+    listing.add_argument("--offset", type=int, default=0, help="Skip this many sessions after sorting and deduplication (default: 0)")
     listing.add_argument("--all", action="store_true", help="Include Claude subagents")
     listing.add_argument("--json", action="store_true")
+    listing.add_argument("--desktop", action="store_true", help="Discover Claude Desktop conversations and their current transcript IDs")
     reading = commands.add_parser("read", help="Read one exact session ID or JSONL path")
     reading.add_argument("session")
     reading.add_argument("--platform", choices=("all", "claude", "codex", "pi"), default="all")
@@ -337,6 +502,11 @@ def parser():
     reading.add_argument("--all", action="store_true", help="Show the whole session")
     reading.add_argument("--tools", action="store_true", help="Include tool calls and results")
     reading.add_argument("--json", action="store_true")
+    reading.add_argument("--current", action="store_true", help="Resolve a Claude transcript to the current Desktop conversation branch")
+    lineage = commands.add_parser("lineage", help="Inspect Claude Desktop transcript and rewind relationships")
+    lineage.add_argument("session")
+    lineage.add_argument("--platform", choices=("all", "claude"), default="all")
+    lineage.add_argument("--json", action="store_true")
     sending = commands.add_parser("send", help="Send to Codex or a managed Pi session")
     sending.add_argument("session")
     sending.add_argument("message", nargs="?")
@@ -359,6 +529,8 @@ def main():
     args = parser().parse_args()
     if args.command == "list" and args.limit < 1:
         raise ValueError("--limit must be positive")
+    if args.command == "list" and args.offset < 0:
+        raise ValueError("--offset must be non-negative")
     if args.command == "read" and args.last < 1:
         raise ValueError("--last must be positive")
     if args.command == "send" and not args.message and not sys.stdin.isatty():
@@ -373,6 +545,8 @@ def main():
         do_read(args)
     elif args.command == "send":
         do_send(args)
+    elif args.command == "lineage":
+        do_lineage(args)
     return 0
 
 
@@ -382,6 +556,8 @@ def remote_main():
         do_list(args)
     elif args.command == "read":
         do_read(args)
+    elif args.command == "lineage":
+        do_lineage(args)
     else:
         do_send(args)
     return 0
