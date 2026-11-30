@@ -4,6 +4,7 @@
 import argparse
 from collections import Counter
 from datetime import datetime, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import shutil
 import signal
 import socket
 import socketserver
+import stat
 import subprocess
 import sys
 
@@ -97,7 +99,11 @@ def identify(path):
         return None
     if first.get("type") == "session_meta":
         payload = first.get("payload") or {}
-        return {"platform": "codex", "id": payload.get("id"), "cwd": payload.get("cwd")}
+        info = {"platform": "codex", "id": payload.get("id"), "cwd": payload.get("cwd")}
+        source = payload.get("source")
+        if isinstance(source, dict) and "subagent" in source:  # A fork alone is not a subagent.
+            info["subagent"] = True
+        return info
     if first.get("type") == "session":
         return {"platform": "pi", "id": first.get("id"), "cwd": first.get("cwd")}
     if (isinstance(first.get("step_index"), int) and not isinstance(first.get("step_index"), bool)
@@ -164,8 +170,18 @@ def session(path):
     if not info or not info.get("id"):
         return None
     info["path"] = str(path)
-    info["updated"] = path.stat().st_mtime
+    try:
+        info["updated"] = path.stat().st_mtime
+    except OSError:  # The agent may delete or rotate a transcript during discovery.
+        return None
     return info
+
+
+def mtime(path):
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
 
 
 def timestamp_text(timestamp):
@@ -323,14 +339,129 @@ def text_parts(content, kinds=("text", "input_text", "output_text", "Text")):
                      if isinstance(part, dict) and part.get("type") in kinds and isinstance(part.get("text"), str))
 
 
-def add(items, role, text, timestamp=None, name=None):
+def add(items, role, text, timestamp=None, name=None, recorded_role=None):
     if text:
         item = {"role": role, "text": text}
         if timestamp:
             item["timestamp"] = timestamp
         if name:
             item["name"] = name
+        if recorded_role and recorded_role != role:
+            item["recorded_role"] = recorded_role
         items.append(item)
+
+
+# Roles that count toward `read --last N`. Injected context, notifications,
+# summaries, errors and tool traffic are shown but do not use up the budget.
+CONVERSATION_ROLES = ("user", "assistant", "agent")
+
+_ENVELOPE_RE = re.compile(r"\s*<([A-Za-z][\w-]*)(?:\s[^>]*)?>.*?</\1>", re.DOTALL)
+
+
+def split_envelopes(text, tags):
+    """Peel complete leading <tag>...</tag> envelopes whose tag is known.
+
+    Only whole envelopes at the start count, so a person quoting a tag in the
+    middle of a message keeps their text as written.
+    """
+    found = []
+    pos = 0
+    while True:
+        match = _ENVELOPE_RE.match(text, pos)
+        if not match or match.group(1) not in tags:
+            break
+        found.append(match.group(0).strip())
+        pos = match.end()
+    return found, text[pos:].strip()
+
+
+def emit_human(out, content, timestamp, context_tags, recorded_role="user"):
+    """Emit a human-authored message, splitting harness-injected envelopes into context."""
+    blocks = [content] if isinstance(content, str) else [
+        part.get("text") for part in content if isinstance(part, dict)
+        and part.get("type") in ("text", "input_text") and isinstance(part.get("text"), str)
+    ] if isinstance(content, list) else []
+    texts = []
+    for block in blocks:
+        envelopes, rest = split_envelopes(block, context_tags)
+        for envelope in envelopes:
+            add(out, "context", envelope, timestamp, recorded_role=recorded_role)
+        if rest:
+            texts.append(rest)
+    add(out, "user", "\n\n".join(texts), timestamp, recorded_role=recorded_role)
+
+
+CLAUDE_CONTEXT_TAGS = ("system-reminder", "artifact-view-context", "local-command-caveat",
+                       "local-command-stdout", "local-command-stderr")
+CLAUDE_NOTIFICATION_TAGS = ("task-notification",)
+CLAUDE_ROUTED_KINDS = ("peer", "coordinator", "task-notification")
+
+
+def claude_queued(row):
+    attachment = row.get("attachment")
+    if (row.get("type") == "attachment" and isinstance(attachment, dict)
+            and attachment.get("type") == "queued_command"):
+        return attachment
+    return None
+
+
+def claude_origin(row):
+    holder = claude_queued(row) or row
+    origin = holder.get("origin")
+    return origin if isinstance(origin, dict) else {}
+
+
+def claude_is_message(row, include_sidechain):
+    """True for rows that carry conversation turns: user/assistant rows and queued prompts.
+
+    isMeta rows are skipped unless their origin says another agent or the app routed them in.
+    """
+    if not include_sidechain and any(row.get(key) for key in ("isSidechain", "teamName")):
+        return False
+    if claude_queued(row):
+        return True
+    if row.get("type") not in ("user", "assistant"):
+        return False
+    return not row.get("isMeta") or claude_origin(row).get("kind") in CLAUDE_ROUTED_KINDS
+
+
+def claude_emit(out, row, show_tools):
+    timestamp = row.get("timestamp")
+    queued = claude_queued(row)
+    if queued:
+        content, recorded = queued.get("prompt"), "queued_command"
+    else:
+        content, recorded = (row.get("message") or {}).get("content"), row.get("type")
+    if recorded == "assistant":
+        add(out, "assistant", text_parts(content, ("text",)), timestamp)
+    else:
+        origin = claude_origin(row)
+        kind = origin.get("kind")
+        if kind == "peer":
+            sender = origin.get("name") or origin.get("from")
+            add(out, "agent", text_parts(content, ("text",)), timestamp,
+                sender if isinstance(sender, str) else None, recorded)
+        elif kind == "task-notification":
+            add(out, "notification", text_parts(content, ("text",)), timestamp, "task", recorded)
+        elif kind not in (None, "human"):
+            add(out, "notification", text_parts(content, ("text",)), timestamp, str(kind), recorded)
+        elif row.get("isCompactSummary"):
+            add(out, "summary", text_parts(content, ("text",)), timestamp, "compaction", recorded)
+        else:
+            text = text_parts(content, ("text",))
+            notes, rest = split_envelopes(text, CLAUDE_NOTIFICATION_TAGS)
+            if kind is None and notes and not rest:  # Older records carry no origin.
+                add(out, "notification", text, timestamp, "task", recorded)
+            else:
+                emit_human(out, content, timestamp, CLAUDE_CONTEXT_TAGS, recorded)
+    if show_tools and isinstance(content, list) and not queued:
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_use":
+                add(out, "tool_call", json.dumps(block.get("input", {}), ensure_ascii=False), timestamp, block.get("name"))
+            elif block.get("type") == "tool_result":
+                add(out, "tool_result", text_parts(block.get("content")), timestamp)
 
 
 def claude_messages(path, show_tools):
@@ -339,9 +470,7 @@ def claude_messages(path, show_tools):
     linked = [row for row in entries if isinstance(row.get("uuid"), str)
               and row.get("type") in ("user", "assistant", "progress", "system", "attachment")]
     # An explicitly selected subagent file is itself a readable conversation.
-    main_messages = [row for row in entries if row.get("type") in ("user", "assistant")
-                     and not any(row.get(key) for key in ("isSidechain", "teamName", "isMeta"))]
-    include_sidechain = not main_messages
+    include_sidechain = not any(claude_is_message(row, False) for row in entries)
     if linked:
         if any(row.get("parentUuid") is not None and not isinstance(row["parentUuid"], str) for row in linked):
             raise ValueError("Invalid Claude transcript parentUuid: " + str(path))
@@ -354,15 +483,13 @@ def claude_messages(path, show_tools):
             seen = set()
             while row and row["uuid"] not in seen:
                 seen.add(row["uuid"])
-                if (row.get("type") in ("user", "assistant") and not row.get("isMeta")
-                        and (include_sidechain or not any(row.get(key) for key in ("isSidechain", "teamName")))):
+                if claude_is_message(row, include_sidechain):
                     leaves.append(row)
                     break
                 row = by_id.get(row.get("parentUuid"))
         positions = {row["uuid"]: i for i, row in enumerate(linked)}
         leaf = max(leaves, key=lambda row: positions[row["uuid"]]) if leaves else None
-        if leaf is None and any(row.get("type") in ("user", "assistant") and not row.get("isMeta")
-                                for row in linked):
+        if leaf is None and any(claude_is_message(row, True) for row in linked):
             raise ValueError("No main conversation leaf in Claude transcript: " + str(path))
         chain = []
         seen = set()
@@ -375,22 +502,36 @@ def claude_messages(path, show_tools):
             raise ValueError("Cycle in Claude transcript parent links: " + str(path))
         entries = list(reversed(chain))
     for row in entries:
-        role = row.get("type")
-        if (role not in ("user", "assistant") or row.get("isMeta")
-                or (not include_sidechain and any(row.get(key) for key in ("isSidechain", "teamName")))):
-            continue
-        message = row.get("message") or {}
-        content = message.get("content")
-        add(out, role, text_parts(content, ("text",)), row.get("timestamp"))
-        if show_tools and isinstance(content, list):
-            for block in content:
-                if not isinstance(block, dict):
-                    continue
-                if block.get("type") == "tool_use":
-                    add(out, "tool_call", json.dumps(block.get("input", {}), ensure_ascii=False), row.get("timestamp"), block.get("name"))
-                elif block.get("type") == "tool_result":
-                    add(out, "tool_result", text_parts(block.get("content")), row.get("timestamp"))
+        if claude_is_message(row, include_sidechain):
+            claude_emit(out, row, show_tools)
     return out
+
+
+CODEX_CONTEXT_TAGS = ("environment_context", "user_instructions", "guardian_tool_descriptions",
+                      "external_codex_apps_open_page", "turn_aborted")
+_CODEX_AGENTS_RE = re.compile(r"# AGENTS\.md instructions(?: for [^\n]*)?\n\n<INSTRUCTIONS>.*</INSTRUCTIONS>\s*\Z",
+                              re.DOTALL)
+
+
+def codex_emit_user(out, content, timestamp):
+    """Codex records model input as role=user, which includes app-injected context."""
+    parts = content if isinstance(content, list) else [{"type": "input_text", "text": content}]
+    human = []
+    for part in parts:
+        if not isinstance(part, dict) or part.get("type") not in ("text", "input_text", "Text"):
+            continue
+        text = part.get("text")
+        if not isinstance(text, str):
+            continue
+        if _CODEX_AGENTS_RE.match(text):
+            add(out, "context", text.strip(), timestamp, recorded_role="user")
+            continue
+        envelopes, rest = split_envelopes(text, CODEX_CONTEXT_TAGS)
+        for envelope in envelopes:
+            add(out, "context", envelope, timestamp, recorded_role="user")
+        if rest:
+            human.append(rest)
+    add(out, "user", "\n\n".join(human), timestamp)
 
 
 def codex_messages(path, show_tools):
@@ -408,10 +549,19 @@ def codex_messages(path, show_tools):
         role = None
         content = None
         name = None
+        parts = None
         if typ == "response_item":
             if payload.get("type") == "message" and payload.get("role") in ("user", "assistant"):
                 role = payload["role"]
                 content = text_parts(payload.get("content"))
+                if role == "user":
+                    parts = payload.get("content")
+            elif payload.get("type") == "agent_message":
+                author, recipient = payload.get("author"), payload.get("recipient")
+                label = " -> ".join(value for value in (author, recipient) if isinstance(value, str) and value)
+                add(out, "agent", text_parts(payload.get("content")), row.get("timestamp"), label or None,
+                    "agent_message")
+                continue
             elif show_tools and payload.get("type") in ("function_call", "custom_tool_call"):
                 role, name = "tool_call", payload.get("name")
                 content = payload.get("arguments") or payload.get("input")
@@ -423,6 +573,7 @@ def codex_messages(path, show_tools):
             if item.get("type") in ("UserMessage", "AgentMessage"):
                 role = "user" if item["type"] == "UserMessage" else "assistant"
                 content = text_parts(item.get("content"))
+                parts = item.get("content")
         if role and content:
             if not isinstance(content, str):
                 content = json.dumps(content, ensure_ascii=False)
@@ -430,7 +581,10 @@ def codex_messages(path, show_tools):
             if typ == "event_msg" and raw[key]:
                 raw[key] -= 1
                 continue
-            add(out, role, content, row.get("timestamp"), name)
+            if role == "user":
+                codex_emit_user(out, parts, row.get("timestamp"))
+            else:
+                add(out, role, content, row.get("timestamp"), name)
     return out
 
 
@@ -475,9 +629,43 @@ def antigravity_user_text(content):
     return _USER_METADATA_RE.sub("", content).strip()
 
 
+def _antigravity_same(old, new):
+    # Whole-record comparison: a retry that repeats the same prompt differs only in
+    # created_at, and must still start a new attempt.
+    return old == new
+
+
+def antigravity_steps(path):
+    """Replay step revisions in file order and return the surviving steps.
+
+    Each step is normally written once. A retry after an error rewrites earlier
+    step indexes: a non-identical row for an index that already has later steps
+    after it starts a new attempt, so that step and everything after it from the
+    failed attempt are dropped. Exact duplicates are skipped, and a new snapshot
+    of the latest step replaces it.
+    """
+    steps = []
+    where = {}  # step_index -> position in steps
+    for row in rows(path):
+        index = row.get("step_index")
+        if not isinstance(index, int) or isinstance(index, bool):
+            steps.append(row)
+            continue
+        at = where.get(index)
+        if at is not None:
+            if _antigravity_same(steps[at], row):
+                continue
+            for dropped in steps[at:]:
+                where.pop(dropped.get("step_index"), None)
+            del steps[at:]
+        where[index] = len(steps)
+        steps.append(row)
+    return steps
+
+
 def antigravity_messages(path, show_tools):
     out = []
-    for row in rows(path):
+    for row in antigravity_steps(path):
         typ = row.get("type")
         timestamp = row.get("created_at")
         if typ == "USER_INPUT":
@@ -501,6 +689,12 @@ def antigravity_messages(path, show_tools):
             if isinstance(content, str) and content.strip():
                 parts.append(content)
             add(out, "tool_result", "\n".join(parts), timestamp)
+        elif typ == "ERROR_MESSAGE":  # Shown by default so a failed turn is not a silent ending.
+            parts = []
+            for value in (row.get("error"), row.get("content")):
+                if isinstance(value, str) and value.strip() and value.strip() not in parts:
+                    parts.append(value.strip())
+            add(out, "error", "\n".join(parts), timestamp, recorded_role=typ)
     return out
 
 
@@ -533,11 +727,16 @@ def do_list(args):
             if more:
                 print("# More results: use --offset {} --limit {}".format(args.offset + args.limit, args.limit))
         return
-    candidates = sorted(files(args.platform, args.all), key=lambda path: (-path.stat().st_mtime, str(path)))
+    stamped = [(mtime(path), path) for path in files(args.platform, args.all)]
+    candidates = [path for stamp, path in sorted(
+        ((stamp, path) for stamp, path in stamped if stamp is not None),
+        key=lambda item: (-item[0], str(item[1])))]
     found = []
     seen = set()
     for path in candidates:
         info = session(path)
+        if info and info.get("subagent") and not args.all:
+            continue
         if info and (info["platform"], info["id"]) not in seen:
             found.append(info)
             seen.add((info["platform"], info["id"]))
@@ -561,7 +760,7 @@ def do_read(args):
             else resolve(args.session, args.platform))
     messages = read_session(info, args.tools, args.all)
     if not args.all:
-        conversation = [index for index, item in enumerate(messages) if item["role"] in ("user", "assistant")]
+        conversation = [index for index, item in enumerate(messages) if item["role"] in CONVERSATION_ROLES]
         if len(conversation) > args.last:
             messages = messages[conversation[-args.last]:]
     if args.json:
@@ -694,19 +893,65 @@ class _BridgeHandler(socketserver.StreamRequestHandler):
                 pass
 
 
+def _claim_bridge_socket(sock_path):
+    """Take the bridge lock and clear only a stale socket; return the held lock fd.
+
+    The lock serialises startup between bridges. A path that is not a socket, or a
+    socket some process still answers on, is left alone.
+    """
+    lock_fd = os.open(str(sock_path) + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(lock_fd)
+        raise ValueError("Another AgentWire bridge is already running for " + str(sock_path))
+    try:
+        try:
+            before = os.lstat(sock_path)
+        except FileNotFoundError:
+            return lock_fd
+        if not stat.S_ISSOCK(before.st_mode):
+            raise ValueError("Refusing to replace {}: it exists and is not a socket".format(sock_path))
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(2)
+            try:
+                probe.connect(str(sock_path))
+            except FileNotFoundError:
+                return lock_fd  # Removed while probing.
+            except ConnectionRefusedError:
+                pass  # Nobody is listening: the only error that proves the socket is stale.
+            except OSError as error:
+                raise ValueError("Cannot tell whether {} is in use ({}); leaving it alone".format(
+                    sock_path, error.strerror or error))
+            else:
+                raise ValueError("A bridge is already listening on " + str(sock_path))
+        try:
+            after = os.lstat(sock_path)
+        except FileNotFoundError:
+            return lock_fd
+        if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
+            raise ValueError("{} changed while checking it; leaving it alone".format(sock_path))
+        sock_path.unlink()
+        return lock_fd
+    except BaseException:
+        os.close(lock_fd)
+        raise
+
+
 def do_antigravity_bridge(args):
     sock_path = antigravity_bridge_socket()
     sock_path.parent.mkdir(parents=True, exist_ok=True)
-    if sock_path.exists() or sock_path.is_symlink():
-        if sock_path.is_dir():
-            raise ValueError("Bridge socket path is a directory: " + str(sock_path))
-        sock_path.unlink()
+    lock_fd = _claim_bridge_socket(sock_path)
     old_umask = os.umask(0o177)
     try:
         server = _BridgeServer(str(sock_path), _BridgeHandler)
+    except BaseException:
+        os.close(lock_fd)
+        raise
     finally:
         os.umask(old_umask)
     os.chmod(sock_path, 0o600)
+    owned = os.lstat(sock_path)
 
     def _handle_signal(signum, frame):
         raise KeyboardInterrupt()
@@ -721,10 +966,13 @@ def do_antigravity_bridge(args):
         signal.signal(signal.SIGTERM, prev_term)
         signal.signal(signal.SIGINT, prev_int)
         server.server_close()
-        try:
-            sock_path.unlink()
+        try:  # Remove the socket only if it is still the one this bridge created.
+            current = os.lstat(sock_path)
+            if (current.st_dev, current.st_ino) == (owned.st_dev, owned.st_ino):
+                sock_path.unlink()
         except FileNotFoundError:
             pass
+        os.close(lock_fd)
 
 
 def do_install_antigravity_sidecar(args):
@@ -758,15 +1006,31 @@ def normalize_skill_agent(name):
 
 
 def find_project_root(start):
-    current = Path(start).resolve()
+    """The enclosing Git root, else the working directory itself; never the home folder."""
+    start = Path(start).resolve()
+    current = start
     while True:
         if (current / ".git").exists():
-            return current
-        if any((current / marker).is_dir() for marker in (".claude", ".codex", ".agents")):
-            return current
+            root = current
+            break
         if current.parent == current:
-            return Path(start).resolve()
+            root = start
+            break
         current = current.parent
+    if root == Path.home().resolve():
+        raise ValueError("Project scope would install into your home folder; run it inside a project")
+    return root
+
+
+def _remove_skill_dir(target_dir):
+    """Remove an old copy-mode install, but only if it holds nothing except SKILL.md."""
+    entries = list(target_dir.iterdir())
+    if any(entry.name != "SKILL.md" or entry.is_dir() for entry in entries):
+        raise ValueError("Refusing to replace {}: it contains files other than SKILL.md; "
+                         "move it away first".format(target_dir))
+    for entry in entries:
+        entry.unlink()
+    target_dir.rmdir()
 
 
 def skill_target_info(agent, scope="user", project_root=None):
@@ -846,12 +1110,14 @@ def _apply_skill_symlink(target_dir, source_dir, force, dry_run):
         target_dir.symlink_to(source_dir)
         return "updated"
     if target_dir.exists():
+        removable = not target_dir.is_dir() or all(
+            entry.name == "SKILL.md" and not entry.is_dir() for entry in target_dir.iterdir())
         if dry_run:
-            return "would_update" if force else "conflict"
+            return "would_update" if force and removable else "conflict"
         if not force:
             raise ValueError("Refusing to overwrite existing path at {} (use --force)".format(target_dir))
         if target_dir.is_dir():
-            shutil.rmtree(target_dir)
+            _remove_skill_dir(target_dir)
         else:
             target_dir.unlink()
         target_dir.symlink_to(source_dir)
@@ -897,16 +1163,17 @@ def _apply_bin_link(self_path, force, dry_run):
     bin_link = bin_dir / "agentwire"
     if bin_link.is_symlink() and bin_link.resolve() == self_path:
         status = "unchanged"
+    elif bin_link.is_dir() and not bin_link.is_symlink():
+        raise ValueError("Refusing to replace directory at {}; move it away first".format(bin_link))
     elif bin_link.exists() or bin_link.is_symlink():
+        if bin_link.resolve() == self_path:
+            raise ValueError("{} is this script itself; not replacing it".format(bin_link))
         if dry_run:
             status = "would_update" if force else "conflict"
         elif not force:
             raise ValueError("Refusing to overwrite existing file at {} (use --force)".format(bin_link))
         else:
-            if bin_link.is_dir() and not bin_link.is_symlink():
-                shutil.rmtree(bin_link)
-            else:
-                bin_link.unlink()
+            bin_link.unlink()
             bin_link.symlink_to(self_path)
             status = "linked"
     else:
@@ -962,6 +1229,34 @@ def do_install_skill(args):
         entry = dict(info, agents=[info["agent"]])
         by_target[key] = entry
         deduped.append(entry)
+    source_real = source_dir.resolve()
+    for entry in deduped:
+        target = entry["skill_dir"]
+        # A target that is (or holds, or sits inside) the bundled source would let a
+        # forced install delete the source and replace it with a link to itself.
+        target_real = target.parent.resolve() / target.name
+        if (target_real == source_real or source_real in target_real.parents
+                or target_real in source_real.parents):
+            raise ValueError("Refusing to install over the bundled skill source: " + str(target))
+    if not args.dry_run:
+        # Check every target first so a later conflict cannot leave a partial install.
+        for entry in deduped:
+            apply = _apply_skill_symlink if args.symlink else _apply_skill_copy
+            target = entry["skill_dir"]
+            if apply(target, source_dir if args.symlink else source_file, args.force, True) != "conflict":
+                continue
+            if target.is_symlink() or (target / "SKILL.md").is_symlink():
+                reason = "Refusing to overwrite existing symlink at {} (use --force)"
+            elif args.symlink and args.force:
+                reason = "Refusing to replace {}: it contains files other than SKILL.md; move it away first"
+            elif args.symlink:
+                reason = "Refusing to overwrite existing path at {} (use --force)"
+            else:
+                reason = "Refusing to overwrite modified skill at {} (use --force)"
+            raise ValueError(reason.format(target) + "; nothing was installed")
+        if args.link_bin and _apply_bin_link(self_path, args.force, True)["status"] == "conflict":
+            raise ValueError("Refusing to overwrite existing file at {} (use --force); nothing was installed".format(
+                _apply_bin_link(self_path, args.force, True)["path"]))
     results = []
     for entry in deduped:
         target_dir = entry["skill_dir"]
@@ -1018,6 +1313,33 @@ def do_install_skill(args):
         print("Tip: 'agentwire' is not on PATH; pass --link-bin to symlink ~/.local/bin/agentwire")
 
 
+def tool_dirs():
+    # A non-login SSH shell often has only /usr/bin:/bin on PATH, so also look
+    # where user, Homebrew and npm installs usually put CLIs.
+    configured = os.environ.get("AGENTWIRE_TOOL_DIRS")
+    if configured is not None:
+        return [Path(folder).expanduser() for folder in configured.split(os.pathsep) if folder]
+    return [Path.home() / ".local" / "bin", Path("/opt/homebrew/bin"), Path("/usr/local/bin")]
+
+
+def find_tool(name, override_var):
+    override = os.environ.get(override_var)
+    if override:
+        path = Path(override).expanduser()
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+        raise ValueError("{} points to {}, which is not an executable file".format(override_var, override))
+    found = shutil.which(name)
+    if found:
+        return found
+    for folder in tool_dirs():
+        candidate = folder / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    raise ValueError("{} is not installed on this machine (searched PATH and {}; set {} to its path)".format(
+        name, ", ".join(str(folder) for folder in tool_dirs()), override_var))
+
+
 def do_send(args):
     spec, platform = split_spec(args.session, args.platform)
     if platform in ("all", "pi") and spec in managed_pi():
@@ -1047,7 +1369,8 @@ def do_send(args):
     if info["platform"] == "codex":
         if args.delivery not in (None, "queue"):
             raise ValueError("Codex CLI exposes queue only; steering requires an app-server client")
-        command = ["codex", "queue", "--thread", info["id"], "--message", message]
+        # --message=<text> keeps a message that starts with "-" from being parsed as a flag.
+        command = [find_tool("codex", "AGENTWIRE_CODEX"), "queue", "--thread", info["id"], "--message=" + message]
     else:
         managed_id = info.get("managed_id")
         if not managed_id:
@@ -1057,14 +1380,16 @@ def do_send(args):
                     break
         if not managed_id:
             raise ValueError("Pi session is readable but unmanaged; close its TUI and attach it with pi-mesh first")
-        command = ["pi-mesh", "send", managed_id, message]
+        command = [find_tool("pi-mesh", "AGENTWIRE_PI_MESH"), "send", managed_id, message]
         if args.delivery:
             command += ["--delivery", "follow-up" if args.delivery == "queue" else args.delivery]
-    if not shutil.which(command[0]):
-        raise ValueError(command[0] + " is not installed on this machine")
-    result = subprocess.run(command, check=False)
+    # Script-based CLIs (#!/usr/bin/env node) need their interpreter, which usually
+    # sits beside them, so put the tool's folder and the usual bin folders on PATH.
+    extra = [str(Path(command[0]).parent)] + [str(folder) for folder in tool_dirs()]
+    env = dict(os.environ, PATH=os.pathsep.join(extra + [os.environ.get("PATH", os.defpath)]))
+    result = subprocess.run(command, check=False, env=env)
     if result.returncode:
-        raise ValueError(command[0] + " send failed (exit {})".format(result.returncode))
+        raise ValueError(Path(command[0]).name + " send failed (exit {})".format(result.returncode))
 
 
 def parser():
@@ -1075,14 +1400,16 @@ def parser():
     listing.add_argument("--platform", choices=("all", "claude", "codex", "pi", "antigravity", "agy"), default="all")
     listing.add_argument("--limit", type=int, default=20)
     listing.add_argument("--offset", type=int, default=0, help="Skip this many sessions after sorting and deduplication (default: 0)")
-    listing.add_argument("--all", action="store_true", help="Include Claude subagents")
+    listing.add_argument("--all", action="store_true", help="Include Claude and Codex subagents")
     listing.add_argument("--json", action="store_true")
     listing.add_argument("--desktop", action="store_true", help="Discover Claude Desktop conversations and their current transcript IDs")
     reading = commands.add_parser("read", help="Read one exact session ID or JSONL path")
     reading.add_argument("session")
     reading.add_argument("--platform", choices=("all", "claude", "codex", "pi", "antigravity", "agy"), default="all")
     reading.add_argument("--last", type=int, default=10)
-    reading.add_argument("--all", action="store_true", help="Show the whole session")
+    reading.add_argument("--all", action="store_true",
+                         help="Show the full active conversation; Claude history before a compaction "
+                              "appears as its summary")
     reading.add_argument("--tools", action="store_true", help="Include tool calls and results")
     reading.add_argument("--json", action="store_true")
     reading.add_argument("--current", action="store_true", help="Resolve a Claude transcript to the current Desktop conversation branch")

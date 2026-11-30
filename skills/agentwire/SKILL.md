@@ -55,6 +55,9 @@ agentwire lineage claude:<ID> [--json]
 
 Notes:
 - Use `--tools` when you need tool calls and tool outputs.
+- Roles tell you who said what: `user` is a person, `assistant` the agent, `agent` another agent,
+  `notification` a background task result, `context` harness-injected text, `summary` a compaction summary,
+  `error` a failed turn. Treat `context` and `notification` as background, not as the user's request.
 - Use `--current` (or `claude:local_...`) to follow a rewound Claude Desktop conversation to its active branch.
 
 ## Sending Messages

@@ -1,5 +1,6 @@
 import json
 import os
+import socket
 from pathlib import Path
 import subprocess
 import sys
@@ -262,7 +263,7 @@ class AgentWireTest(unittest.TestCase):
             self.assertEqual(len(run("list", "--platform", "codex", "--json")), 1)
             self.assertEqual(run("--host", "test-host", "read", "pi-id", "--json")["messages"][-1]["text"], "Pi reply")
             command("--host", "test-host", "send", "codex:codex-id", "check this")
-            self.assertEqual(capture.read_text().splitlines(), ["queue", "--thread", "codex-id", "--message", "check this"])
+            self.assertEqual(capture.read_text().splitlines(), ["queue", "--thread", "codex-id", "--message=check this"])
             command("send", "pi:session-managed", "summarize")
             self.assertEqual(capture.read_text().splitlines(), ["send", "session-managed", "summarize"])
             command("send", "pi:session-managed", "later", "--delivery", "queue")
@@ -270,7 +271,7 @@ class AgentWireTest(unittest.TestCase):
             command("send", "pi:session-managed", "now", "--delivery", "steer")
             self.assertEqual(capture.read_text().splitlines(), ["send", "session-managed", "now", "--delivery", "steer"])
             command("send", "codex:codex-id", "later", "--delivery", "queue")
-            self.assertEqual(capture.read_text().splitlines(), ["queue", "--thread", "codex-id", "--message", "later"])
+            self.assertEqual(capture.read_text().splitlines(), ["queue", "--thread", "codex-id", "--message=later"])
             rejected = subprocess.run([sys.executable, str(CLI), "send", "codex:codex-id", "now", "--delivery", "steer"], env=env, text=True, capture_output=True)
             self.assertNotEqual(rejected.returncode, 0)
             self.assertIn("Codex CLI exposes queue only", rejected.stderr)
@@ -700,6 +701,397 @@ class SkillInstallTest(unittest.TestCase):
         self.assertTrue(bin_link.is_symlink())
 
         self.command("--host", "test", "install-skill", error="must run locally")
+
+
+def write_jsonl(path, records):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(record) + "\n" for record in records))
+    return path
+
+
+class AttributionTest(unittest.TestCase):
+    """Who said what: human turns, injected context, notifications, peers, summaries."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name)
+        self.env = dict(os.environ, HOME=str(self.home), CLAUDE_CONFIG_DIR=str(self.home / ".claude"),
+                        CODEX_HOME=str(self.home / ".codex"))
+
+    def run_cli(self, *args):
+        result = subprocess.run([sys.executable, str(CLI), *args], env=self.env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def read(self, *args):
+        return json.loads(self.run_cli("read", *args, "--json"))["messages"]
+
+    def test_claude_roles_queued_prompts_and_peers(self):
+        def row(uuid, parent, kind="user", content="", **extra):
+            return dict(type=kind, uuid=uuid, parentUuid=parent, message={"content": content}, **extra)
+
+        path = write_jsonl(self.home / ".claude/projects/p/claude-roles.jsonl", [
+            row("u1", None, content=[
+                {"type": "text", "text": "<system-reminder>\nharness note\n</system-reminder>"},
+                {"type": "text", "text": "please fix the parser"}], origin={"kind": "human"}),
+            row("a1", "u1", "assistant", [{"type": "text", "text": "on it"}]),
+            row("n1", "a1", content="<task-notification>\n<status>done</status>\n</task-notification>",
+                origin={"kind": "task-notification", "producer": "session-task"}),
+            row("p1", "n1", content="hello from a peer", isMeta=True,
+                origin={"kind": "peer", "from": "local_x", "name": "builder"}),
+            row("m1", "p1", content="hidden meta", isMeta=True),
+            row("s1", "m1", content="This session is being continued...", isCompactSummary=True),
+            row("q0", "s1", content="quote: <system-reminder> is a tag", origin={"kind": "human"}),
+            row("old", "q0", content="<task-notification>legacy</task-notification>"),
+            row("a2", "old", "assistant", [{"type": "text", "text": "noted"}]),
+            {"type": "attachment", "uuid": "q1", "parentUuid": "a2",
+             "attachment": {"type": "queued_command", "prompt": "<task-notification>bg</task-notification>",
+                            "origin": {"kind": "task-notification"}}},
+            {"type": "attachment", "uuid": "q2", "parentUuid": "q1",
+             "attachment": {"type": "queued_command", "prompt": "also check the docs",
+                            "origin": {"kind": "human"}}},
+        ])
+        messages = self.read(str(path), "--all")
+        self.assertEqual([(m["role"], m.get("name")) for m in messages], [
+            ("context", None), ("user", None), ("assistant", None), ("notification", "task"),
+            ("agent", "builder"), ("summary", "compaction"), ("user", None), ("notification", "task"),
+            ("assistant", None), ("notification", "task"), ("user", None)])
+        self.assertEqual(messages[1]["text"], "please fix the parser")
+        self.assertEqual(messages[6]["text"], "quote: <system-reminder> is a tag")
+        # A trailing queued prompt is the selected leaf and keeps its recorded type.
+        self.assertEqual(messages[-1]["text"], "also check the docs")
+        self.assertEqual(messages[-1]["recorded_role"], "queued_command")
+        self.assertNotIn("hidden meta", [m["text"] for m in messages])
+        # --last counts only user, assistant and agent turns.
+        self.assertEqual([m["role"] for m in self.read(str(path), "--last", "2")],
+                         ["assistant", "notification", "user"])
+
+    def test_codex_context_agent_messages_and_subagents(self):
+        rollouts = self.home / ".codex/sessions/2026/11/30"
+        write_jsonl(rollouts / "rollout-main-id.jsonl", [
+            {"type": "session_meta", "payload": {"id": "main-id", "source": "vscode"}},
+            {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nbe brief\n</INSTRUCTIONS>"},
+                {"type": "input_text", "text": "<environment_context>\n  <cwd>/repo</cwd>\n</environment_context>"}]}},
+            {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "why does <environment_context> show up?"}]}},
+            {"type": "event_msg", "payload": {"type": "item_completed", "item": {
+                "type": "UserMessage", "content": [{"type": "text", "text": "why does <environment_context> show up?"}]}}},
+            {"type": "response_item", "payload": {"type": "agent_message", "author": "/root/review",
+                                                   "recipient": "/root", "content": [
+                {"type": "input_text", "text": "review done"}, {"type": "encrypted_content"}]}},
+            {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [
+                {"type": "output_text", "text": "answer"}]}},
+        ])
+        write_jsonl(rollouts / "rollout-sub-id.jsonl", [
+            {"type": "session_meta", "payload": {"id": "sub-id", "source": {"subagent": {"name": "x"}},
+                                                  "forked_from_id": "main-id"}},
+        ])
+        write_jsonl(rollouts / "rollout-fork-id.jsonl", [
+            {"type": "session_meta", "payload": {"id": "fork-id", "source": "cli", "forked_from_id": "main-id"}},
+        ])
+        messages = self.read("codex:main-id", "--all")
+        self.assertEqual([(m["role"], m.get("name")) for m in messages], [
+            ("context", None), ("context", None), ("user", None), ("agent", "/root/review -> /root"),
+            ("assistant", None)])
+        self.assertEqual(messages[2]["text"], "why does <environment_context> show up?")
+        self.assertEqual(messages[3]["text"], "review done")
+        listed = {item["id"] for item in json.loads(self.run_cli("list", "--platform", "codex", "--json"))}
+        self.assertEqual(listed, {"main-id", "fork-id"})  # A human fork is not a subagent.
+        listed_all = json.loads(self.run_cli("list", "--platform", "codex", "--all", "--json"))
+        self.assertIn("sub-id", {item["id"] for item in listed_all})
+        self.assertTrue(next(item for item in listed_all if item["id"] == "sub-id")["subagent"])
+
+    def test_list_skips_files_that_vanish(self):
+        project = self.home / ".claude/projects/p"
+        write_jsonl(project / "live.jsonl", [{"type": "user", "sessionId": "live", "message": {"content": "hi"}}])
+        (project / "gone.jsonl").symlink_to(project / "missing-target.jsonl")
+        listed = json.loads(self.run_cli("list", "--json"))
+        self.assertEqual([item["id"] for item in listed], ["live"])
+
+
+class AntigravityRetryTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name)
+        self.env = dict(os.environ, HOME=str(self.home), ANTIGRAVITY_HOME=str(self.home / "ag"))
+
+    def read(self, rows):
+        write_jsonl(self.home / "ag/brain/conv/.system_generated/logs/transcript_full.jsonl", rows)
+        result = subprocess.run([sys.executable, str(CLI), "read", "agy:conv", "--all", "--tools", "--json"],
+                                env=self.env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return [(m["role"], m["text"]) for m in json.loads(result.stdout)["messages"]]
+
+    @staticmethod
+    def step(index, kind, content="", **extra):
+        source = "USER_EXPLICIT" if kind == "USER_INPUT" else "MODEL"
+        return dict(step_index=index, source=source, type=kind, status="DONE", content=content, **extra)
+
+    def test_retry_drops_failed_attempt_including_longer_stale_suffix(self):
+        step = self.step
+        messages = self.read([
+            step(0, "USER_INPUT", "<USER_REQUEST>first</USER_REQUEST>"),
+            step(1, "PLANNER_RESPONSE", "reply one"),
+            step(2, "USER_INPUT", "<USER_REQUEST>second</USER_REQUEST>"),
+            step(3, "PLANNER_RESPONSE", "partial"),
+            step(4, "GENERIC", "tool output"),
+            step(5, "ERROR_MESSAGE", "failed", error="model overloaded"),
+            # Retry: steps 2-3 are rewritten and the attempt ends sooner than the failed one.
+            step(2, "USER_INPUT", "<USER_REQUEST>second, retried</USER_REQUEST>"),
+            step(3, "PLANNER_RESPONSE", "reply two"),
+            step(3, "PLANNER_RESPONSE", "reply two"),  # Exact duplicate.
+        ])
+        self.assertEqual(messages, [("user", "first"), ("assistant", "reply one"),
+                                    ("user", "second, retried"), ("assistant", "reply two")])
+
+    def test_same_prompt_retry_ending_after_input(self):
+        step = self.step
+        messages = self.read([
+            step(0, "USER_INPUT", "<USER_REQUEST>go</USER_REQUEST>", created_at="2026-11-30T01:00:00Z"),
+            step(1, "PLANNER_RESPONSE", "first try", created_at="2026-11-30T01:00:01Z"),
+            step(2, "ERROR_MESSAGE", "failed", error="overloaded", created_at="2026-11-30T01:00:02Z"),
+            # Retry with the identical prompt; only the timestamp differs, and the log ends here.
+            step(0, "USER_INPUT", "<USER_REQUEST>go</USER_REQUEST>", created_at="2026-11-30T01:00:30Z"),
+        ])
+        self.assertEqual(messages, [("user", "go")])
+
+    def test_error_without_retry_is_shown(self):
+        step = self.step
+        messages = self.read([
+            step(0, "USER_INPUT", "<USER_REQUEST>go</USER_REQUEST>"),
+            step(1, "ERROR_MESSAGE", "failed", error="model overloaded"),
+        ])
+        self.assertEqual(messages, [("user", "go"), ("error", "model overloaded\nfailed")])
+
+
+class SendLookupTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name)
+        write_jsonl(self.home / ".codex/sessions/2026/11/30/rollout-c-id.jsonl",
+                    [{"type": "session_meta", "payload": {"id": "c-id"}}])
+        self.capture = self.home / "capture"
+        self.env = dict(os.environ, HOME=str(self.home), CODEX_HOME=str(self.home / ".codex"),
+                        AGENTWIRE_CAPTURE=str(self.capture), PATH="/usr/bin:/bin",
+                        AGENTWIRE_TOOL_DIRS=str(self.home / ".local/bin"))
+        self.env.pop("AGENTWIRE_CODEX", None)
+
+    def fake(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$AGENTWIRE_CAPTURE"\n')
+        path.chmod(0o755)
+        return path
+
+    def send(self, *args, env=None):
+        return subprocess.run([sys.executable, str(CLI), "send", "codex:c-id", *args],
+                              env=env or self.env, text=True, capture_output=True)
+
+    def test_user_bin_fallback_override_and_leading_dash(self):
+        # Not on the minimal PATH, but in ~/.local/bin as a non-login SSH shell would see it.
+        self.fake(self.home / ".local/bin/codex")
+        result = self.send("--", "-starts with a dash")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.capture.read_text().splitlines(),
+                         ["queue", "--thread", "c-id", "--message=-starts with a dash"])
+
+        override = self.fake(self.home / "elsewhere/codex-custom")
+        result = self.send("via override", env=dict(self.env, AGENTWIRE_CODEX=str(override)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.capture.read_text().splitlines()[-1], "--message=via override")
+
+        result = self.send("x", env=dict(self.env, AGENTWIRE_CODEX=str(self.home / "nope")))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("AGENTWIRE_CODEX points to", result.stderr)
+
+    def test_missing_tool_names_override(self):
+        result = self.send("x")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("set AGENTWIRE_CODEX", result.stderr)
+
+
+class InstallSafetyTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name)
+        # Work on a copy so a failed guard can never touch the real bundled skill.
+        self.checkout = self.home / "checkout"
+        (self.checkout / "skills/agentwire").mkdir(parents=True)
+        self.cli = self.checkout / "agentwire"
+        self.cli.write_bytes(CLI.read_bytes())
+        self.cli.chmod(0o755)
+        self.source = self.checkout / "skills/agentwire/SKILL.md"
+        self.source.write_text("---\nname: agentwire\n---\nskill\n")
+        self.env = dict(os.environ, HOME=str(self.home), PATH="/usr/bin:/bin",
+                        CLAUDE_CONFIG_DIR=str(self.home / ".claude"), CODEX_HOME=str(self.home / ".codex"),
+                        ANTIGRAVITY_HOME=str(self.home / ".gemini/antigravity"),
+                        ANTIGRAVITY_CONFIG_DIR=str(self.home / ".gemini/config"),
+                        ANTIGRAVITY_AGENTAPI=str(self.home / "missing"),
+                        AGENTWIRE_BIN_DIR=str(self.home / ".local/bin"))
+
+    def run_cli(self, *args, cwd=None, env=None):
+        return subprocess.run([sys.executable, str(self.cli), *args], env=env or self.env, cwd=cwd,
+                              text=True, capture_output=True)
+
+    def test_force_never_deletes_unrecognised_content(self):
+        target = self.home / ".claude/skills/agentwire"
+        target.mkdir(parents=True)
+        (target / "SKILL.md").write_text("mine\n")
+        (target / "notes.md").write_text("keep me\n")
+        dry = json.loads(self.run_cli("install-skill", "--agent", "claude", "--symlink", "--force",
+                                      "--dry-run", "--json").stdout)
+        self.assertEqual(dry["results"][0]["status"], "conflict")
+        result = self.run_cli("install-skill", "--agent", "claude", "--symlink", "--force")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("contains files other than SKILL.md", result.stderr)
+        self.assertEqual((target / "notes.md").read_text(), "keep me\n")
+
+        bin_dir = self.home / ".local/bin/agentwire"
+        (bin_dir / "keep").mkdir(parents=True)
+        result = self.run_cli("install-skill", "--agent", "codex", "--link-bin", "--force")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Refusing to replace directory", result.stderr)
+        self.assertTrue((bin_dir / "keep").is_dir())
+
+    def test_target_resolving_to_bundled_source_is_refused(self):
+        env = dict(self.env, CLAUDE_CONFIG_DIR=str(self.checkout))
+        result = self.run_cli("install-skill", "--agent", "claude", "--symlink", "--force", env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("bundled skill source", result.stderr)
+        self.assertTrue(self.source.is_file() and not self.source.parent.is_symlink())
+
+    def test_symlinked_parent_overlap_and_no_partial_install(self):
+        link = self.home / "config-link"
+        link.symlink_to(self.checkout)
+        result = self.run_cli("install-skill", "--agent", "claude", "--symlink", "--force",
+                              env=dict(self.env, CLAUDE_CONFIG_DIR=str(link)))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("bundled skill source", result.stderr)
+        self.assertTrue(self.source.is_file() and not self.source.parent.is_symlink())
+
+        codex_target = self.home / ".codex/skills/agentwire/SKILL.md"
+        codex_target.parent.mkdir(parents=True)
+        codex_target.write_text("locally modified\n")
+        result = self.run_cli("install-skill", "--agent", "claude,codex", "--link-bin")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("nothing was installed", result.stderr)
+        self.assertFalse((self.home / ".claude/skills/agentwire").exists())
+        self.assertFalse((self.home / ".local/bin/agentwire").exists())
+        self.assertEqual(codex_target.read_text(), "locally modified\n")
+
+    def test_project_root_prefers_git_and_never_home(self):
+        repo = self.home / "work/repo"
+        (repo / ".git").mkdir(parents=True)
+        nested = repo / "pkg"
+        (nested / ".claude").mkdir(parents=True)  # A nearer config folder must not win over the Git root.
+        out = json.loads(self.run_cli("install-skill", "--scope", "project", "--agent", "claude", "--json",
+                                      cwd=nested).stdout)
+        self.assertEqual(Path(out["results"][0]["target"]), (repo / ".claude/skills/agentwire").resolve())
+
+        loose = self.home / "work/loose"
+        loose.mkdir(parents=True)
+        out = json.loads(self.run_cli("install-skill", "--scope", "project", "--agent", "claude", "--json",
+                                      cwd=loose).stdout)
+        self.assertEqual(Path(out["results"][0]["target"]), (loose / ".claude/skills/agentwire").resolve())
+
+        (self.home / ".claude").mkdir(exist_ok=True)
+        result = self.run_cli("install-skill", "--scope", "project", "--agent", "claude", cwd=self.home)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("home folder", result.stderr)
+
+
+class BridgeOwnershipTest(unittest.TestCase):
+    def setUp(self):
+        self.sock_dir = tempfile.TemporaryDirectory(dir="/tmp", prefix="aw_")
+        self.addCleanup(self.sock_dir.cleanup)
+        self.sock = Path(self.sock_dir.name) / "b.sock"
+        self.env = dict(os.environ, HOME=self.sock_dir.name, AGENTWIRE_ANTIGRAVITY_BRIDGE_SOCKET=str(self.sock),
+                        ANTIGRAVITY_LS_ADDRESS="127.0.0.1:1")
+
+    def start(self):
+        proc = subprocess.Popen([sys.executable, str(CLI), "antigravity-bridge"], env=self.env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.wait(), proc.stderr.close()))
+        return proc
+
+    def wait_for_socket(self, proc):
+        deadline = time.monotonic() + 5
+        while not self.sock.exists():
+            self.assertIsNone(proc.poll(), "bridge exited early")
+            self.assertLess(time.monotonic(), deadline, "bridge socket never appeared")
+            time.sleep(0.05)
+
+    def bridge_error(self):
+        result = subprocess.run([sys.executable, str(CLI), "antigravity-bridge"], env=self.env,
+                                text=True, capture_output=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        return result.stderr
+
+    def test_refuses_regular_file_and_live_socket(self):
+        self.sock.write_text("not a socket")
+        self.assertIn("is not a socket", self.bridge_error())
+        self.assertEqual(self.sock.read_text(), "not a socket")
+        self.sock.unlink()
+
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as other:
+            other.bind(str(self.sock))
+            other.listen(1)
+            self.assertIn("already listening", self.bridge_error())
+            self.assertTrue(self.sock.exists())
+        self.sock.unlink()
+
+    def test_second_bridge_refused_and_cleanup_spares_foreign_socket(self):
+        first = self.start()
+        self.wait_for_socket(first)
+        self.assertIn("already running", self.bridge_error())
+        # Replace the socket underneath the running bridge; on exit it must not remove the newcomer.
+        self.sock.unlink()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as newcomer:
+            newcomer.bind(str(self.sock))
+            first.terminate()
+            first.wait(timeout=5)
+            self.assertTrue(self.sock.exists())
+        self.sock.unlink()
+
+    def test_probe_errors_other_than_refused_keep_the_socket(self):
+        import importlib.machinery
+        import importlib.util
+        from unittest import mock
+        loader = importlib.machinery.SourceFileLoader("agentwire_module", str(CLI))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(module)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stale:
+            stale.bind(str(self.sock))  # A real socket file with no listener.
+        for error in (PermissionError(13, "Permission denied"), socket.timeout("timed out")):
+            class Probe(socket.socket):
+                def connect(self, address, error=error):
+                    raise error
+            with mock.patch.object(module.socket, "socket", Probe):
+                with self.assertRaises(ValueError) as caught:
+                    module._claim_bridge_socket(self.sock)
+            self.assertIn("leaving it alone", str(caught.exception))
+            self.assertTrue(self.sock.exists())
+
+    def test_stale_socket_is_replaced(self):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stale:
+            stale.bind(str(self.sock))
+        proc = self.start()
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                    client.connect(str(self.sock))
+                    client.sendall(b'{"action": "ping"}\n')
+                    self.assertIn(b'"ok": true', client.recv(4096))
+                break
+            except OSError:
+                self.assertIsNone(proc.poll(), "bridge exited early")
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
 
 
 if __name__ == "__main__":
