@@ -1,39 +1,71 @@
 # AgentWire
 
-A single Python 3 CLI for reading local Claude Code, Codex, Pi, and Antigravity JSONL sessions. It can run the same code over SSH without installing AgentWire on the remote Mac.
+Let your coding agents read each other's sessions and send each other messages, across Claude Code, Codex, Pi and Antigravity, on this Mac or on another one over SSH.
+
+AgentWire is one Python file with no dependencies. An agent (or you) can list recent sessions, read what another agent was asked and what it answered, follow Claude Desktop rewinds to the current branch, and queue a message into a running Codex, Pi or Antigravity session. A bundled agent skill teaches Claude Code, Codex and Antigravity to do this on their own when you paste a session link.
+
+| Agent | List and read | Send |
+| --- | --- | --- |
+| Claude Code (CLI and Desktop) | Yes, including Desktop conversations, rewinds and subagents | No, read-only |
+| Codex | Yes, including subagents and inter-agent messages | Yes, queued with `codex queue` |
+| Pi | Yes | Yes, for sessions managed by [pi-mesh](https://github.com/streichsbaer/pi-mesh) |
+| Antigravity | Yes | Yes, with `agentapi` or the AgentWire Bridge sidecar |
+
+Requirements: Python 3.9 or newer, standard library only. AgentWire is developed on macOS; the tests also run on Linux in CI. `--host` needs SSH access and `python3` on the other machine, and nothing else is installed there.
+
+Session formats are observed app internals, not public APIs, so a harness release can change them. Transcripts often hold secrets and private conversations: AgentWire reads them only on the machine where they live (or through your own SSH connection), sends them nowhere else, and never edits them.
+
+## Install
+
+Clone the repository, then optionally install the agent skill and put `agentwire` on your `PATH`:
 
 ```sh
-chmod +x agentwire
-./agentwire list
-./agentwire list --platform agy
-./agentwire read codex:SESSION_ID
-./agentwire read codex://threads/SESSION_ID
-./agentwire read antigravity:SESSION_ID
-./agentwire read agy:SESSION_ID
-./agentwire read conversation://SESSION_ID
-./agentwire read /path/to/session.jsonl --last 20 --tools --json
-./agentwire --host my-mac list --platform pi
-./agentwire --host my-mac read pi:SESSION_ID --json
+git clone https://github.com/streichsbaer/agentwire.git
+cd agentwire
+./agentwire install-skill --dry-run
+./agentwire install-skill --symlink --link-bin
 ```
 
-Use an SSH alias from `~/.ssh/config` for `--host`. The remote Mac needs Python 3 and access to its session files; AgentWire streams itself to `python3 -` through SSH. Session IDs are exact. A path or a `platform:ID` copied from `list` works for `read` and `send` (`agy:` is a shorthand alias for `antigravity:`). `read` shows the last 10 conversation messages by default; `--all` shows the whole session. `list --all` includes Claude and Codex subagents. JSON output is available for `list`, `read` and `lineage`.
+For the CLI alone, download the single file from a release tag:
+
+```sh
+mkdir -p ~/.local/bin
+curl -fsSL -o ~/.local/bin/agentwire https://raw.githubusercontent.com/streichsbaer/agentwire/v0.2.0/agentwire
+chmod +x ~/.local/bin/agentwire
+agentwire --version
+```
+
+## Usage
+
+```sh
+agentwire list
+agentwire list --platform agy
+agentwire read codex:SESSION_ID
+agentwire read codex://threads/SESSION_ID
+agentwire read antigravity:SESSION_ID
+agentwire read agy:SESSION_ID
+agentwire read conversation://SESSION_ID
+agentwire read /path/to/session.jsonl --last 20 --tools --json
+agentwire --host my-mac list --platform pi
+agentwire --host my-mac read pi:SESSION_ID --json
+```
+
+Without `--link-bin`, run `./agentwire` from the checkout instead. Use an SSH alias from `~/.ssh/config` for `--host`. The remote Mac needs Python 3 and access to its session files; AgentWire streams itself to `python3 -` through SSH. Session IDs are exact. A path or a `platform:ID` copied from `list` works for `read` and `send` (`agy:` is a shorthand alias for `antigravity:`). `read` shows the last 10 conversation messages by default; `--all` shows the whole session. `list --all` includes Claude and Codex subagents. JSON output is available for `list`, `read` and `lineage`.
 
 Messages can be sent to Codex through `codex queue`, to managed Pi sessions through `pi-mesh send`, and to Antigravity sessions through `agentapi send-message` (or the optional `AgentWire Bridge` sidecar):
 
 ```sh
-./agentwire send codex:SESSION_ID 'Please check the failing test'
-./agentwire send codex:SESSION_ID 'Please check this afterward' --delivery queue
-./agentwire send pi:MANAGED_SESSION_ID 'Check this now' --delivery steer
-./agentwire send pi:MANAGED_SESSION_ID 'Check this afterward' --delivery queue
-printf '%s' 'Please summarize your work' | ./agentwire --host my-mac send pi:MANAGED_SESSION_ID
-./agentwire send agy:SESSION_ID 'Please check this next'
+agentwire send codex:SESSION_ID 'Please check the failing test'
+agentwire send codex:SESSION_ID 'Please check this afterward' --delivery queue
+agentwire send pi:MANAGED_SESSION_ID 'Check this now' --delivery steer
+agentwire send pi:MANAGED_SESSION_ID 'Check this afterward' --delivery queue
+printf '%s' 'Please summarize your work' | agentwire --host my-mac send pi:MANAGED_SESSION_ID
+agentwire send agy:SESSION_ID 'Please check this next'
 ```
 
 The corresponding CLI must be installed where the session runs. Codex sends use `codex queue`; its CLI does not expose steering, so `--delivery steer` fails for Codex. Pi sends require a pi-mesh managed session; `--delivery queue` maps to pi-mesh `follow-up`, while `steer` guides active work. Pi's default `auto` follows up during active work. An unmanaged Pi transcript is read-only. Claude Code transcripts are read-only because a safe CLI command for delivering into an already running Claude session has not been verified. AgentWire never edits a transcript directly.
 
 `send` looks for `codex` and `pi-mesh` on `PATH`, then in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`, because a non-interactive SSH shell often has only `/usr/bin:/bin` on its `PATH`. Set `AGENTWIRE_CODEX` or `AGENTWIRE_PI_MESH` to an executable's path to choose one explicitly, or `AGENTWIRE_TOOL_DIRS` (a `:`-separated list) to replace the fallback folders. With `--host`, set these on the remote machine.
-
-Run the small format and SSH transport check with `python3 -m unittest -q test_agentwire.py`.
 
 ## Who said what
 
@@ -74,7 +106,7 @@ Antigravity transcripts are discovered under `~/.gemini/antigravity/brain/<id>/.
 `agentapi` only runs directly when `ANTIGRAVITY_LS_ADDRESS` is set in the environment (for example, inside an Antigravity agent session or sidecar). To send from an external terminal or over `--host` SSH:
 
 ```sh
-./agentwire install-antigravity-sidecar
+agentwire install-antigravity-sidecar
 ```
 
 This writes `~/.gemini/config/sidecars/agentwire-bridge/sidecar.json` without modifying `config.json`. Enable **AgentWire Bridge** in Antigravity's Automations / Sidecars settings; it runs `agentwire antigravity-bridge` with `ANTIGRAVITY_LS_ADDRESS` and listens on `~/.gemini/antigravity/agentwire-bridge.sock` (`AGENTWIRE_ANTIGRAVITY_BRIDGE_SOCKET` overrides the socket path). Antigravity `send` rejects `--delivery` because `agentapi` does not expose delivery modes. The bridge takes a lock next to its socket, refuses to start when another bridge is answering or the path is not a socket, replaces only a stale socket, and on exit removes only the socket it created.
@@ -84,9 +116,9 @@ This writes `~/.gemini/config/sidecars/agentwire-bridge/sidecar.json` without mo
 Both `list` and `list --desktop` return at most 20 items by default, newest first. Use `--limit` to change the page size and `--offset` to skip items:
 
 ```sh
-./agentwire --host my-mac list --desktop --limit 20 --offset 0
-./agentwire --host my-mac list --desktop --limit 20 --offset 20
-./agentwire list --platform codex --limit 10 --offset 10 --json
+agentwire --host my-mac list --desktop --limit 20 --offset 0
+agentwire --host my-mac list --desktop --limit 20 --offset 20
+agentwire list --platform codex --limit 10 --offset 10 --json
 ```
 
 Desktop conversations sort by `lastActivityAt`, falling back to the metadata file's modification time when activity is missing or invalid. Text output shows the activity timestamp in UTC; fallback timestamps are marked `(metadata mtime)`. Desktop JSON includes `updated` (epoch seconds), `updated_at` (UTC ISO timestamp), and `updated_source` (`lastActivityAt` or `metadata_mtime`). Ordinary transcript lists sort by file modification time and display that time in UTC. Ties use stable ID/path ordering.
@@ -98,11 +130,11 @@ Offsets apply after filtering and deduplication. Text output includes a next-off
 A Desktop conversation can have multiple Claude transcript IDs after rewinds. AgentWire discovers the conversation metadata on the machine where Claude runs, so you can find the stable Desktop ID, title, current transcript ID, and earlier branches:
 
 ```sh
-./agentwire list --desktop
-./agentwire --host my-mac list --desktop --json
-./agentwire --host my-mac lineage claude:OLD_TRANSCRIPT_ID --json
-./agentwire --host my-mac read claude:OLD_TRANSCRIPT_ID --current --last 20 --json
-./agentwire --host my-mac read claude:local_DESKTOP_CONVERSATION_ID --last 20 --json
+agentwire list --desktop
+agentwire --host my-mac list --desktop --json
+agentwire --host my-mac lineage claude:OLD_TRANSCRIPT_ID --json
+agentwire --host my-mac read claude:OLD_TRANSCRIPT_ID --current --last 20 --json
+agentwire --host my-mac read claude:local_DESKTOP_CONVERSATION_ID --last 20 --json
 ```
 
 `list --desktop` lists Claude Desktop conversations, including archived ones. Its IDs work in `lineage` and `read`; a `local_…` Desktop ID always resolves to that conversation's current transcript. Ordinary `list` continues to list transcript files across all supported agents. `--platform claude` can be used with either listing mode.
@@ -125,6 +157,10 @@ Desktop metadata fields (`sessionId`, `cliSessionId`, `priorCliSessionIds`, `rew
 `--current` and `lineage` currently support Claude Desktop only. CLI-only Claude sessions remain readable by exact ID without Desktop metadata. Codex retains its existing same-ID rollout handling, and Pi retains its existing message-branch handling; AgentWire does not infer cross-session lineage for either platform.
 
 The transcript branch reader follows the approach in Anthropic's [SDK session implementation](https://github.com/anthropics/claude-agent-sdk-python/blob/main/src/claude_agent_sdk/_internal/sessions.py). See also the official [session documentation](https://code.claude.com/docs/en/agent-sdk/sessions) for independent fork behavior.
+
+## Tests
+
+Run `python3 -m unittest -q test_agentwire.py`. The tests build small fixture transcripts under a temporary home folder.
 
 ## Licence
 

@@ -18,6 +18,8 @@ import subprocess
 import sys
 
 
+__version__ = "0.2.0"
+
 PLATFORM_ALIASES = {"agy": "antigravity"}
 
 
@@ -1394,6 +1396,7 @@ def do_send(args):
 
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--version", action="version", version="agentwire " + __version__)
     cli.add_argument("--host", help="SSH host alias; Python 3 is required there, no install needed")
     commands = cli.add_subparsers(dest="command", required=True)
     listing = commands.add_parser("list", help="List recent local or remote sessions")

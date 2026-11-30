@@ -12,6 +12,13 @@ import unittest
 CLI = Path(__file__).with_name("agentwire")
 
 
+class VersionTest(unittest.TestCase):
+    def test_version_flag(self):
+        result = subprocess.run([sys.executable, str(CLI), "--version"],
+                                capture_output=True, text=True, check=True)
+        self.assertRegex(result.stdout.strip(), r"^agentwire \d+\.\d+\.\d+$")
+
+
 class ClaudeLineageTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
