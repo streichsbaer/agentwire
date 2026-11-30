@@ -1382,7 +1382,8 @@ def do_send(args):
                     break
         if not managed_id:
             raise ValueError("Pi session is readable but unmanaged; close its TUI and attach it with pi-mesh first")
-        command = [find_tool("pi-mesh", "AGENTWIRE_PI_MESH"), "send", managed_id, message]
+        # pi-mesh rejects a positional message that starts with "-"; --message= takes any text.
+        command = [find_tool("pi-mesh", "AGENTWIRE_PI_MESH"), "send", managed_id, "--message=" + message]
         if args.delivery:
             command += ["--delivery", "follow-up" if args.delivery == "queue" else args.delivery]
     # Script-based CLIs (#!/usr/bin/env node) need their interpreter, which usually
