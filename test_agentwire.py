@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -273,6 +274,432 @@ class AgentWireTest(unittest.TestCase):
             rejected = subprocess.run([sys.executable, str(CLI), "send", "codex:codex-id", "now", "--delivery", "steer"], env=env, text=True, capture_output=True)
             self.assertNotEqual(rejected.returncode, 0)
             self.assertIn("Codex CLI exposes queue only", rejected.stderr)
+
+
+class AntigravityTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name)
+        self.ag_home = self.home / ".gemini" / "antigravity"
+        self.brain = self.ag_home / "brain"
+        self.fake_bin = self.home / "bin"
+        self.fake_bin.mkdir()
+        ssh = self.fake_bin / "ssh"
+        ssh.write_text("#!/bin/sh\nexec python3 -\n")
+        ssh.chmod(0o755)
+        self.capture = self.home / "capture"
+        self.fake_agentapi = self.fake_bin / "agentapi"
+        self.fake_agentapi.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "if os.environ.get('FAKE_AGENTAPI_MODE') == 'no_ls':\n"
+            "    print(json.dumps({'error': 'ANTIGRAVITY_LS_ADDRESS is not set'}))\n"
+            "    sys.exit(0)\n"
+            "if os.environ.get('FAKE_AGENTAPI_MODE') == 'fail_exit':\n"
+            "    print('boom', file=sys.stderr)\n"
+            "    sys.exit(2)\n"
+            "with open(os.environ['AGENTWIRE_CAPTURE'], 'w') as f:\n"
+            "    for arg in sys.argv[1:]:\n"
+            "        f.write(arg + '\\n')\n"
+            "print(json.dumps({'response': {'ok': True}}))\n"
+        )
+        self.fake_agentapi.chmod(0o755)
+        self.env = dict(
+            os.environ,
+            HOME=str(self.home),
+            ANTIGRAVITY_HOME=str(self.ag_home),
+            ANTIGRAVITY_AGENTAPI=str(self.fake_agentapi),
+            ANTIGRAVITY_CONFIG_DIR=str(self.home / ".gemini" / "config"),
+            AGENTWIRE_CAPTURE=str(self.capture),
+            PATH=str(self.fake_bin) + os.pathsep + os.environ["PATH"],
+        )
+        self.env.pop("ANTIGRAVITY_LS_ADDRESS", None)
+        self.env.pop("AGENTWIRE_ANTIGRAVITY_BRIDGE_SOCKET", None)
+
+    def write_log(self, conv_id, filename, rows, trailing=""):
+        logs = self.brain / conv_id / ".system_generated" / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        path = logs / filename
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows) + trailing)
+        return path
+
+    def command(self, *args, env=None, error=None):
+        result = subprocess.run(
+            [sys.executable, str(CLI), *args],
+            env=env or self.env,
+            text=True,
+            capture_output=True,
+        )
+        if error:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(error, result.stderr)
+            return result
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_discovery_and_reading(self):
+        full_rows = [
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-11-23T04:20:11Z",
+                "content": (
+                    "<USER_REQUEST>\nHello Antigravity\n</USER_REQUEST>\n"
+                    "<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>\n"
+                    "<USER_SETTINGS_CHANGE>\nignored\n</USER_SETTINGS_CHANGE>"
+                ),
+            },
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-11-23T04:20:12Z",
+                "thinking": "internal thoughts",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "ls"}}],
+            },
+            {
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-11-23T04:20:13Z",
+                "content": "file1.py",
+            },
+            {
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "ERROR",
+                "created_at": "2026-11-23T04:20:14Z",
+                "error": "permission denied",
+                "content": "command failed",
+            },
+            {
+                "step_index": 4,
+                "source": "SYSTEM",
+                "type": "CHECKPOINT",
+                "status": "DONE",
+                "created_at": "2026-11-23T04:20:15Z",
+                "content": "internal checkpoint summary",
+            },
+            {
+                "step_index": 5,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-11-23T04:20:16Z",
+                "content": "Here is the reply.",
+            },
+            {
+                "step_index": 6,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-11-23T04:20:17Z",
+                "content": "Plain follow-up\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>",
+            },
+        ]
+        full_path = self.write_log("conv-full", "transcript_full.jsonl", full_rows, trailing='{"partial":')
+        # Compact log in same conversation must not cause duplicate listing.
+        self.write_log("conv-full", "transcript.jsonl", full_rows[:1])
+        # Fallback to compact transcript when transcript_full.jsonl is absent.
+        self.write_log("conv-compact", "transcript.jsonl", [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Compact q"},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Compact a"},
+        ])
+        # Scratch JSONL files under brain/<id>/scratch must be ignored.
+        scratch = self.brain / "conv-full" / "scratch"
+        scratch.mkdir(parents=True, exist_ok=True)
+        (scratch / "temp.jsonl").write_text(json.dumps({"type": "user", "message": {"content": "scratch"}}) + "\n")
+
+        listed_all = json.loads(self.command("list", "--json"))
+        listed_ag = json.loads(self.command("list", "--platform", "antigravity", "--json"))
+        listed_agy = json.loads(self.command("list", "--platform", "agy", "--json"))
+        self.assertEqual(listed_all, listed_ag)
+        self.assertEqual(listed_ag, listed_agy)
+        self.assertEqual({item["id"] for item in listed_ag}, {"conv-full", "conv-compact"})
+        self.assertTrue(all(item["platform"] == "antigravity" for item in listed_ag))
+        full_item = next(item for item in listed_ag if item["id"] == "conv-full")
+        self.assertEqual(full_item["path"], str(full_path))
+
+        for target in (
+            "antigravity:conv-full",
+            "agy:conv-full",
+            "conversation://conv-full",
+            str(full_path),
+        ):
+            read_conv = json.loads(self.command("read", target, "--all", "--json"))
+            self.assertEqual(read_conv["session"]["id"], "conv-full")
+            self.assertEqual(read_conv["session"]["platform"], "antigravity")
+            self.assertEqual(
+                [(m["role"], m["text"]) for m in read_conv["messages"]],
+                [
+                    ("user", "Hello Antigravity"),
+                    ("assistant", "Here is the reply."),
+                    ("user", "Plain follow-up"),
+                ],
+            )
+
+        remote_tools = json.loads(
+            self.command("--host", "test", "read", "agy:conv-full", "--all", "--tools", "--json")
+        )
+        self.assertEqual(
+            [(m["role"], m.get("name"), m["text"]) for m in remote_tools["messages"]],
+            [
+                ("user", None, "Hello Antigravity"),
+                ("tool_call", "run_command", '{"CommandLine": "ls"}'),
+                ("tool_result", None, "file1.py"),
+                ("tool_result", None, "ERROR: permission denied\ncommand failed"),
+                ("assistant", None, "Here is the reply."),
+                ("user", None, "Plain follow-up"),
+            ],
+        )
+        compact_read = json.loads(self.command("read", "agy:conv-compact", "--json"))
+        self.assertEqual([m["text"] for m in compact_read["messages"]], ["Compact q", "Compact a"])
+
+    def test_direct_send_and_errors(self):
+        self.write_log("conv-send", "transcript_full.jsonl", [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "hi"},
+        ])
+        # Neither ANTIGRAVITY_LS_ADDRESS nor bridge socket -> helpful error.
+        self.command("send", "agy:conv-send", "hello", error="install-antigravity-sidecar")
+
+        env_ls = dict(self.env, ANTIGRAVITY_LS_ADDRESS="127.0.0.1:12345")
+        self.command("send", "agy:conv-send", "hello direct", env=env_ls)
+        self.assertEqual(self.capture.read_text().splitlines(), ["send-message", "conv-send", "hello direct"])
+
+        self.command("--host", "test", "send", "antigravity:conv-send", "hello ssh", env=env_ls)
+        self.assertEqual(self.capture.read_text().splitlines(), ["send-message", "conv-send", "hello ssh"])
+
+        self.command("send", "agy:conv-send", "msg", "--delivery", "queue", env=env_ls,
+                     error="does not expose --delivery")
+        self.command("send", "agy:conv-send", "msg", "--delivery", "steer", env=env_ls,
+                     error="does not expose --delivery")
+
+        env_no_ls_err = dict(env_ls, FAKE_AGENTAPI_MODE="no_ls")
+        self.command("send", "agy:conv-send", "msg", env=env_no_ls_err,
+                     error="ANTIGRAVITY_LS_ADDRESS is not set")
+
+        env_fail_exit = dict(env_ls, FAKE_AGENTAPI_MODE="fail_exit")
+        self.command("send", "agy:conv-send", "msg", env=env_fail_exit, error="agentapi failed: boom")
+
+    def test_bridge_and_sidecar_install(self):
+        self.write_log("conv-bridge", "transcript_full.jsonl", [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "hi"},
+        ])
+        sock_dir = tempfile.TemporaryDirectory(dir="/tmp", prefix="aw_")
+        self.addCleanup(sock_dir.cleanup)
+        sock_path = Path(sock_dir.name) / "b.sock"
+
+        bridge_env = dict(
+            self.env,
+            ANTIGRAVITY_LS_ADDRESS="127.0.0.1:1",
+            AGENTWIRE_ANTIGRAVITY_BRIDGE_SOCKET=str(sock_path),
+        )
+        proc = subprocess.Popen(
+            [sys.executable, str(CLI), "antigravity-bridge"],
+            env=bridge_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while not sock_path.exists():
+                if proc.poll() is not None:
+                    out, err = proc.communicate()
+                    self.fail(f"Bridge exited early ({proc.returncode}): {out} {err}")
+                if time.monotonic() >= deadline:
+                    self.fail("Timed out waiting for Antigravity bridge socket")
+                time.sleep(0.05)
+
+            client_env = dict(self.env, AGENTWIRE_ANTIGRAVITY_BRIDGE_SOCKET=str(sock_path))
+            client_env.pop("ANTIGRAVITY_LS_ADDRESS", None)
+
+            self.command("send", "agy:conv-bridge", "hello via bridge", env=client_env)
+            self.assertEqual(self.capture.read_text().splitlines(),
+                             ["send-message", "conv-bridge", "hello via bridge"])
+
+            self.command("--host", "test", "send", "antigravity:conv-bridge", "hello remote bridge", env=client_env)
+            self.assertEqual(self.capture.read_text().splitlines(),
+                             ["send-message", "conv-bridge", "hello remote bridge"])
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+        self.assertFalse(sock_path.exists())
+
+        out = self.command("install-antigravity-sidecar")
+        sidecar_path = self.home / ".gemini" / "config" / "sidecars" / "agentwire-bridge" / "sidecar.json"
+        self.assertTrue(sidecar_path.is_file())
+        self.assertIn(str(sidecar_path), out)
+        sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        self.assertEqual(sidecar["display_name"], "AgentWire Bridge")
+        self.assertEqual(sidecar["restart_policy"], "always")
+        self.assertEqual(sidecar["command"], sys.executable)
+        self.assertEqual(sidecar["args"], [str(CLI.resolve()), "antigravity-bridge"])
+        self.assertFalse((self.home / ".gemini" / "config" / "config.json").exists())
+
+        self.command("--host", "test", "antigravity-bridge", error="must run locally")
+        self.command("--host", "test", "install-antigravity-sidecar", error="must run locally")
+
+
+class SkillInstallTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name)
+        self.fake_bin = self.home / "bin"
+        self.fake_bin.mkdir()
+        ssh = self.fake_bin / "ssh"
+        ssh.write_text("#!/bin/sh\nexec python3 -\n")
+        ssh.chmod(0o755)
+        self.env = dict(
+            os.environ,
+            HOME=str(self.home),
+            PATH=str(self.fake_bin),
+            CLAUDE_CONFIG_DIR=str(self.home / ".claude"),
+            CODEX_HOME=str(self.home / ".codex"),
+            ANTIGRAVITY_HOME=str(self.home / ".gemini" / "antigravity"),
+            ANTIGRAVITY_CONFIG_DIR=str(self.home / ".gemini" / "config"),
+            ANTIGRAVITY_AGENTAPI=str(self.home / "missing-agentapi"),
+            AGENTWIRE_BIN_DIR=str(self.home / ".local" / "bin"),
+        )
+        self.source_dir = CLI.resolve().parent / "skills" / "agentwire"
+        self.source_file = self.source_dir / "SKILL.md"
+
+    def command(self, *args, cwd=None, error=None):
+        result = subprocess.run(
+            [sys.executable, str(CLI), *args],
+            env=self.env,
+            cwd=cwd,
+            text=True,
+            capture_output=True,
+        )
+        if error:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(error, result.stderr)
+            return result
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_auto_detection_dry_run_and_all_agents(self):
+        # With no agent folders or binaries, auto-detect fails without --all-agents.
+        self.command("install-skill", error="No known agents")
+
+        # Create only ~/.claude folder and a codex binary (no ~/.codex folder).
+        (self.home / ".claude").mkdir()
+        codex_bin = self.fake_bin / "codex"
+        codex_bin.write_text("#!/bin/sh\nexit 0\n")
+        codex_bin.chmod(0o755)
+
+        dry = json.loads(self.command("install-skill", "--dry-run", "--json"))
+        self.assertEqual(dry["mode"], "copy")
+        self.assertTrue(dry["dry_run"])
+        detected_map = {item["agent"]: item for item in dry["detected"]}
+        self.assertTrue(detected_map["claude"]["detected"])
+        self.assertTrue(detected_map["claude"]["folder_exists"])
+        self.assertTrue(detected_map["codex"]["detected"])
+        self.assertFalse(detected_map["codex"]["folder_exists"])
+        self.assertEqual(detected_map["codex"]["binary"], str(codex_bin))
+        self.assertFalse(detected_map["antigravity"]["detected"])
+        self.assertFalse(detected_map["agents"]["detected"])
+        self.assertEqual([r["agent"] for r in dry["results"]], ["claude", "codex"])
+        self.assertEqual([r["status"] for r in dry["results"]], ["would_install", "would_install"])
+        self.assertFalse((self.home / ".claude" / "skills" / "agentwire" / "SKILL.md").exists())
+        self.assertFalse((self.home / ".codex").exists())
+
+        installed = json.loads(self.command("install-skill", "--json"))
+        self.assertEqual(
+            [(r["agent"], r["status"]) for r in installed["results"]],
+            [("claude", "installed"), ("codex", "installed")],
+        )
+        for root in (".claude", ".codex"):
+            target = self.home / root / "skills" / "agentwire" / "SKILL.md"
+            self.assertTrue(target.is_file())
+            self.assertEqual(target.read_bytes(), self.source_file.read_bytes())
+        self.assertFalse((self.home / ".gemini" / "config" / "skills" / "agentwire").exists())
+        self.assertFalse((self.home / ".agents" / "skills" / "agentwire").exists())
+
+        # --all-agents installs all 4 targets regardless of detection.
+        all_res = json.loads(self.command("install-skill", "--all-agents", "--json"))
+        self.assertEqual(
+            {r["agent"]: r["status"] for r in all_res["results"]},
+            {"claude": "unchanged", "codex": "unchanged", "antigravity": "installed", "agents": "installed"},
+        )
+        self.assertTrue((self.home / ".gemini" / "config" / "skills" / "agentwire" / "SKILL.md").is_file())
+        self.assertTrue((self.home / ".agents" / "skills" / "agentwire" / "SKILL.md").is_file())
+
+    def test_idempotency_conflict_force_and_symlink(self):
+        (self.home / ".claude").mkdir()
+        first = json.loads(self.command("install-skill", "--agent", "claude", "--json"))
+        self.assertEqual(first["results"][0]["status"], "installed")
+
+        again = json.loads(self.command("install-skill", "--agent", "claude", "--json"))
+        self.assertEqual(again["results"][0]["status"], "unchanged")
+
+        target_file = self.home / ".claude" / "skills" / "agentwire" / "SKILL.md"
+        target_file.write_text("locally modified\n", encoding="utf-8")
+        self.command("install-skill", "--agent", "claude", error="Refusing to overwrite modified skill")
+
+        forced = json.loads(self.command("install-skill", "--agent", "claude", "--force", "--json"))
+        self.assertEqual(forced["results"][0]["status"], "updated")
+        self.assertEqual(target_file.read_bytes(), self.source_file.read_bytes())
+
+        # Switching from copy to --symlink requires --force.
+        self.command("install-skill", "--agent", "claude", "--symlink", error="Refusing to overwrite existing path")
+        sym = json.loads(self.command("install-skill", "--agent", "claude", "--symlink", "--force", "--json"))
+        self.assertEqual(sym["mode"], "symlink")
+        self.assertEqual(sym["results"][0]["status"], "updated")
+        target_dir = self.home / ".claude" / "skills" / "agentwire"
+        self.assertTrue(target_dir.is_symlink())
+        self.assertEqual(target_dir.resolve(), self.source_dir.resolve())
+
+        sym_again = json.loads(self.command("install-skill", "--agent", "claude", "--symlink", "--json"))
+        self.assertEqual(sym_again["results"][0]["status"], "unchanged")
+
+    def test_project_scope_dedup_link_bin_and_remote_rejection(self):
+        repo = self.home / "repo"
+        (repo / ".git").mkdir(parents=True)
+        sub = repo / "nested" / "dir"
+        sub.mkdir(parents=True)
+
+        proj = json.loads(self.command("install-skill", "--scope", "project", "--all-agents", "--json", cwd=sub))
+        self.assertEqual(proj["scope"], "project")
+        self.assertEqual(len(proj["results"]), 3)
+        ag_entry = next(r for r in proj["results"] if "antigravity" in r["agents"])
+        self.assertEqual(ag_entry["agents"], ["antigravity", "agents"])
+        self.assertEqual(Path(ag_entry["target"]), (repo / ".agents" / "skills" / "agentwire").resolve())
+        self.assertTrue((repo / ".claude" / "skills" / "agentwire" / "SKILL.md").is_file())
+        self.assertTrue((repo / ".codex" / "skills" / "agentwire" / "SKILL.md").is_file())
+        self.assertTrue((repo / ".agents" / "skills" / "agentwire" / "SKILL.md").is_file())
+
+        bin_res = json.loads(self.command("install-skill", "--agent", "agy", "--link-bin", "--json"))
+        bin_link = self.home / ".local" / "bin" / "agentwire"
+        self.assertEqual(bin_res["bin_link"]["status"], "linked")
+        self.assertTrue(bin_link.is_symlink())
+        self.assertEqual(bin_link.resolve(), CLI.resolve())
+
+        bin_again = json.loads(self.command("install-skill", "--agent", "agy", "--link-bin", "--json"))
+        self.assertEqual(bin_again["bin_link"]["status"], "unchanged")
+
+        bin_link.unlink()
+        bin_link.write_text("#!/bin/sh\n")
+        self.command("install-skill", "--agent", "agy", "--link-bin", error="Refusing to overwrite existing file")
+        bin_forced = json.loads(self.command("install-skill", "--agent", "agy", "--link-bin", "--force", "--json"))
+        self.assertEqual(bin_forced["bin_link"]["status"], "linked")
+        self.assertTrue(bin_link.is_symlink())
+
+        self.command("--host", "test", "install-skill", error="must run locally")
 
 
 if __name__ == "__main__":

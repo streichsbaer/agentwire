@@ -7,9 +7,56 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import signal
+import socket
+import socketserver
 import subprocess
 import sys
+
+
+PLATFORM_ALIASES = {"agy": "antigravity"}
+
+
+def normalize_platform(name):
+    return PLATFORM_ALIASES.get(name, name)
+
+
+def antigravity_home():
+    return Path(os.environ.get("ANTIGRAVITY_HOME", Path.home() / ".gemini" / "antigravity")).expanduser()
+
+
+def antigravity_roots():
+    if "ANTIGRAVITY_HOME" in os.environ:
+        return [antigravity_home() / "brain"]
+    gemini = Path.home() / ".gemini"
+    return [
+        gemini / "antigravity" / "brain",
+        gemini / "antigravity-cli" / "brain",
+        gemini / "antigravity-ide" / "brain",
+    ]
+
+
+def antigravity_agentapi():
+    override = os.environ.get("ANTIGRAVITY_AGENTAPI")
+    if override:
+        path = Path(override).expanduser()
+        return str(path) if path.is_file() and os.access(path, os.X_OK) else None
+    found = shutil.which("agentapi")
+    if found:
+        return found
+    candidate = antigravity_home() / "bin" / "agentapi"
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return None
+
+
+def antigravity_bridge_socket():
+    return Path(os.environ.get(
+        "AGENTWIRE_ANTIGRAVITY_BRIDGE_SOCKET",
+        antigravity_home() / "agentwire-bridge.sock",
+    )).expanduser()
 
 
 def roots():
@@ -20,7 +67,16 @@ def roots():
         "claude": [claude / "projects"],
         "codex": [codex / "sessions", codex / "archived_sessions"],
         "pi": [home / ".pi" / "agent" / "sessions"],
+        "antigravity": antigravity_roots(),
     }
+
+
+def antigravity_id(path):
+    abs_path = Path(os.path.abspath(path))
+    if (abs_path.parent.name == "logs" and abs_path.parent.parent.name == ".system_generated"
+            and len(abs_path.parents) >= 3 and abs_path.parents[2].name):
+        return abs_path.parents[2].name
+    return abs_path.stem
 
 
 def rows(path):
@@ -44,17 +100,41 @@ def identify(path):
         return {"platform": "codex", "id": payload.get("id"), "cwd": payload.get("cwd")}
     if first.get("type") == "session":
         return {"platform": "pi", "id": first.get("id"), "cwd": first.get("cwd")}
+    if (isinstance(first.get("step_index"), int) and not isinstance(first.get("step_index"), bool)
+            and isinstance(first.get("source"), str) and isinstance(first.get("type"), str)):
+        return {"platform": "antigravity", "id": antigravity_id(path), "cwd": None}
     if first.get("type") in ("user", "assistant", "queue-operation", "summary", "file-history-snapshot") or "sessionId" in first:
         return {"platform": "claude", "id": path.stem, "cwd": None}
     return None
 
 
 def files(platform="all", include_all=False):
+    platform = normalize_platform(platform)
     for name, dirs in roots().items():
         if platform not in ("all", name):
             continue
         for root in dirs:
             if not root.is_dir():
+                continue
+            if name == "antigravity":
+                try:
+                    entries = sorted(root.iterdir())
+                except OSError:
+                    continue
+                for entry in entries:
+                    try:
+                        if not entry.is_dir():
+                            continue
+                        logs = entry / ".system_generated" / "logs"
+                        full = logs / "transcript_full.jsonl"
+                        if full.is_file():
+                            yield full
+                            continue
+                        compact = logs / "transcript.jsonl"
+                        if compact.is_file():
+                            yield compact
+                    except OSError:
+                        continue
                 continue
             for folder, _, names in os.walk(root):
                 if name == "claude" and not include_all and Path(folder).name == "subagents":
@@ -174,6 +254,7 @@ def resolve_current(spec, platform="all"):
 
 
 def split_spec(spec, platform):
+    platform = normalize_platform(platform)
     if spec.startswith("codex://threads/"):
         if platform not in ("all", "codex"):
             raise ValueError("Session link and --platform disagree")
@@ -181,11 +262,19 @@ def split_spec(spec, platform):
         if not spec:
             raise ValueError("Codex task link has no ID")
         return spec, "codex"
+    if spec.startswith("conversation://"):
+        if platform not in ("all", "antigravity"):
+            raise ValueError("Session link and --platform disagree")
+        spec = spec[len("conversation://"):].split("?", 1)[0].rstrip("/")
+        if not spec:
+            raise ValueError("Antigravity conversation link has no ID")
+        return spec, "antigravity"
     prefix, separator, remainder = spec.partition(":")
-    if separator and prefix in roots():
-        if platform not in ("all", prefix):
+    canon = normalize_platform(prefix)
+    if separator and canon in roots():
+        if platform not in ("all", canon):
             raise ValueError("Session prefix and --platform disagree")
-        return remainder, prefix
+        return remainder, canon
     return spec, platform
 
 
@@ -208,7 +297,7 @@ def resolve(spec, platform="all"):
                     return info
     matches = []
     for path in files(platform, include_all=True):
-        if spec not in path.name:
+        if spec not in path.name and antigravity_id(path) != spec:
             continue
         info = session(path)
         if info and (info["id"] == spec or path.stem == spec):
@@ -370,11 +459,61 @@ def pi_messages(path, show_tools):
     return out
 
 
+_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+_USER_METADATA_RE = re.compile(
+    r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>",
+    re.DOTALL,
+)
+
+
+def antigravity_user_text(content):
+    if not isinstance(content, str):
+        return ""
+    match = _USER_REQUEST_RE.search(content)
+    if match and match.group(1).strip():
+        return match.group(1).strip()
+    return _USER_METADATA_RE.sub("", content).strip()
+
+
+def antigravity_messages(path, show_tools):
+    out = []
+    for row in rows(path):
+        typ = row.get("type")
+        timestamp = row.get("created_at")
+        if typ == "USER_INPUT":
+            add(out, "user", antigravity_user_text(row.get("content")), timestamp)
+        elif typ == "PLANNER_RESPONSE":
+            content = row.get("content")
+            if isinstance(content, str) and content.strip():
+                add(out, "assistant", content, timestamp)
+            if show_tools:
+                calls = row.get("tool_calls")
+                for call in calls if isinstance(calls, list) else []:
+                    if isinstance(call, dict):
+                        add(out, "tool_call", json.dumps(call.get("args", {}), ensure_ascii=False),
+                            timestamp, call.get("name"))
+        elif typ == "GENERIC" and show_tools:
+            err = row.get("error")
+            content = row.get("content")
+            parts = []
+            if isinstance(err, str) and err.strip():
+                parts.append("ERROR: " + err.strip())
+            if isinstance(content, str) and content.strip():
+                parts.append(content)
+            add(out, "tool_result", "\n".join(parts), timestamp)
+    return out
+
+
 def read_session(info, show_tools, all_rollouts=False):
     path = Path(info["path"])
     if info["platform"] == "codex" and all_rollouts and info.get("paths"):
         return [message for item in info["paths"] for message in codex_messages(Path(item), show_tools)]
-    return {"claude": claude_messages, "codex": codex_messages, "pi": pi_messages}[info["platform"]](path, show_tools)
+    return {
+        "claude": claude_messages,
+        "codex": codex_messages,
+        "pi": pi_messages,
+        "antigravity": antigravity_messages,
+    }[info["platform"]](path, show_tools)
 
 
 def do_list(args):
@@ -448,6 +587,437 @@ def do_lineage(args):
         print("# transcripts: " + ", ".join(desktop["transcript_ids"]))
 
 
+def run_agentapi(args_list):
+    binary = antigravity_agentapi()
+    if not binary:
+        raise ValueError("agentapi is not installed on this machine")
+    result = subprocess.run([binary, *args_list], text=True, capture_output=True, check=False)
+    data = None
+    if result.stdout and result.stdout.strip():
+        try:
+            data = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            data = None
+    if isinstance(data, dict) and data.get("error"):
+        raise ValueError("agentapi: " + str(data["error"]))
+    if result.returncode:
+        detail = (result.stderr or "").strip() or (result.stdout or "").strip() or "exit {}".format(result.returncode)
+        raise ValueError("agentapi failed: " + detail)
+    return data if isinstance(data, dict) else {}
+
+
+def send_via_antigravity_bridge(action, payload):
+    sock_path = antigravity_bridge_socket()
+    if not sock_path.exists():
+        return None
+    request = json.dumps({"action": action, **payload}, ensure_ascii=False).encode("utf-8") + b"\n"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(30)
+            client.connect(str(sock_path))
+            client.sendall(request)
+            chunks = []
+            while True:
+                chunk = client.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                if b"\n" in chunk:
+                    break
+    except OSError:
+        raise ValueError("Antigravity bridge socket exists but is not responding: " + str(sock_path))
+    raw = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+    if not raw:
+        raise ValueError("agentwire bridge: empty response")
+    try:
+        resp = json.loads(raw)
+    except json.JSONDecodeError:
+        raise ValueError("agentwire bridge: invalid JSON response")
+    if not isinstance(resp, dict):
+        raise ValueError("agentwire bridge: invalid response")
+    if resp.get("ok") is True:
+        return resp
+    raise ValueError("agentwire bridge: " + str(resp.get("error") or "unknown error"))
+
+
+_BRIDGE_MAX_BYTES = 10 * 1024 * 1024
+
+
+class _BridgeServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class _BridgeHandler(socketserver.StreamRequestHandler):
+    def _reply(self, payload):
+        self.wfile.write(json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n")
+        self.wfile.flush()
+
+    def handle(self):
+        try:
+            line = self.rfile.readline(_BRIDGE_MAX_BYTES + 1)
+            if not line:
+                return
+            if len(line) > _BRIDGE_MAX_BYTES:
+                self._reply({"ok": False, "error": "Request too large"})
+                return
+            try:
+                req = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._reply({"ok": False, "error": "Invalid JSON request"})
+                return
+            if not isinstance(req, dict):
+                self._reply({"ok": False, "error": "Request must be a JSON object"})
+                return
+            action = req.get("action")
+            if action == "ping":
+                self._reply({"ok": True, "ls_address": bool(os.environ.get("ANTIGRAVITY_LS_ADDRESS"))})
+            elif action == "send-message":
+                conv_id = req.get("conversation_id")
+                content = req.get("content")
+                if not isinstance(conv_id, str) or not conv_id.strip() or not isinstance(content, str) or not content.strip():
+                    raise ValueError("send-message requires non-empty conversation_id and content")
+                resp = run_agentapi(["send-message", conv_id, content])
+                self._reply({"ok": True, "response": resp})
+            elif action == "get-conversation-metadata":
+                conv_id = req.get("conversation_id")
+                if not isinstance(conv_id, str) or not conv_id.strip():
+                    raise ValueError("get-conversation-metadata requires non-empty conversation_id")
+                resp = run_agentapi(["get-conversation-metadata", conv_id])
+                self._reply({"ok": True, "response": resp})
+            else:
+                self._reply({"ok": False, "error": "Unsupported action"})
+        except (ValueError, OSError) as error:
+            try:
+                self._reply({"ok": False, "error": str(error)})
+            except OSError:
+                pass
+
+
+def do_antigravity_bridge(args):
+    sock_path = antigravity_bridge_socket()
+    sock_path.parent.mkdir(parents=True, exist_ok=True)
+    if sock_path.exists() or sock_path.is_symlink():
+        if sock_path.is_dir():
+            raise ValueError("Bridge socket path is a directory: " + str(sock_path))
+        sock_path.unlink()
+    old_umask = os.umask(0o177)
+    try:
+        server = _BridgeServer(str(sock_path), _BridgeHandler)
+    finally:
+        os.umask(old_umask)
+    os.chmod(sock_path, 0o600)
+
+    def _handle_signal(signum, frame):
+        raise KeyboardInterrupt()
+
+    prev_term = signal.signal(signal.SIGTERM, _handle_signal)
+    prev_int = signal.signal(signal.SIGINT, _handle_signal)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+        server.server_close()
+        try:
+            sock_path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def do_install_antigravity_sidecar(args):
+    config_dir = Path(os.environ.get("ANTIGRAVITY_CONFIG_DIR",
+                                     Path.home() / ".gemini" / "config")).expanduser()
+    sidecar_dir = config_dir / "sidecars" / "agentwire-bridge"
+    sidecar_dir.mkdir(parents=True, exist_ok=True)
+    sidecar_path = sidecar_dir / "sidecar.json"
+    payload = {
+        "display_name": "AgentWire Bridge",
+        "description": "Exposes local Unix socket bridge so agentwire can send messages to Antigravity sessions from external terminals and SSH.",
+        "command": sys.executable,
+        "args": [str(Path(__file__).resolve()), "antigravity-bridge"],
+        "restart_policy": "always",
+    }
+    sidecar_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print("Wrote sidecar configuration: " + str(sidecar_path))
+    print("Enable 'AgentWire Bridge' in Antigravity Automations / Sidecars settings.")
+
+
+SKILL_AGENT_ORDER = ("claude", "codex", "antigravity", "agents")
+
+
+def normalize_skill_agent(name):
+    key = name.strip().lower()
+    if key == "agy":
+        key = "antigravity"
+    if key not in SKILL_AGENT_ORDER:
+        raise ValueError("Unknown skill agent '{}'; supported: {}".format(name, ", ".join(SKILL_AGENT_ORDER)))
+    return key
+
+
+def find_project_root(start):
+    current = Path(start).resolve()
+    while True:
+        if (current / ".git").exists():
+            return current
+        if any((current / marker).is_dir() for marker in (".claude", ".codex", ".agents")):
+            return current
+        if current.parent == current:
+            return Path(start).resolve()
+        current = current.parent
+
+
+def skill_target_info(agent, scope="user", project_root=None):
+    home = Path.home()
+    reasons = []
+    binary = None
+    if scope == "user":
+        if agent == "claude":
+            root_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (home / ".claude")).expanduser()
+            binary = shutil.which("claude")
+        elif agent == "codex":
+            root_dir = Path(os.environ.get("CODEX_HOME") or (home / ".codex")).expanduser()
+            binary = shutil.which("codex")
+        elif agent == "antigravity":
+            root_dir = Path(os.environ.get("ANTIGRAVITY_CONFIG_DIR") or (home / ".gemini" / "config")).expanduser()
+            binary = antigravity_agentapi() or shutil.which("agy")
+        else:
+            root_dir = home / ".agents"
+        folder_exists = root_dir.is_dir()
+        if folder_exists:
+            reasons.append("folder " + str(root_dir))
+        if agent == "antigravity":
+            ag_home = antigravity_home()
+            if ag_home.is_dir():
+                folder_exists = True
+                if ag_home != root_dir:
+                    reasons.append("folder " + str(ag_home))
+        if binary:
+            reasons.append("binary " + binary)
+        detected = folder_exists or bool(binary)
+    else:
+        project_root = Path(project_root)
+        if agent == "claude":
+            root_dir = project_root / ".claude"
+            folder_exists = root_dir.is_dir()
+            if folder_exists:
+                reasons.append("folder " + str(root_dir))
+        elif agent == "codex":
+            root_dir = project_root / ".codex"
+            folder_exists = root_dir.is_dir()
+            if folder_exists:
+                reasons.append("folder " + str(root_dir))
+        elif agent == "antigravity":
+            root_dir = project_root / ".agents"
+            legacy_dir = project_root / ".agent"
+            folder_exists = root_dir.is_dir() or legacy_dir.is_dir()
+            if root_dir.is_dir():
+                reasons.append("folder " + str(root_dir))
+            if legacy_dir.is_dir():
+                reasons.append("folder " + str(legacy_dir))
+        else:
+            root_dir = project_root / ".agents"
+            folder_exists = root_dir.is_dir()
+            if folder_exists:
+                reasons.append("folder " + str(root_dir))
+        detected = folder_exists
+    return {
+        "agent": agent,
+        "root_dir": root_dir,
+        "skill_dir": root_dir / "skills" / "agentwire",
+        "folder_exists": folder_exists,
+        "binary": binary,
+        "detected": detected,
+        "reasons": reasons or ["not found"],
+    }
+
+
+def _apply_skill_symlink(target_dir, source_dir, force, dry_run):
+    if target_dir.is_symlink():
+        if target_dir.resolve() == source_dir.resolve():
+            return "unchanged"
+        if dry_run:
+            return "would_update" if force else "conflict"
+        if not force:
+            raise ValueError("Refusing to overwrite existing symlink at {} (use --force)".format(target_dir))
+        target_dir.unlink()
+        target_dir.symlink_to(source_dir)
+        return "updated"
+    if target_dir.exists():
+        if dry_run:
+            return "would_update" if force else "conflict"
+        if not force:
+            raise ValueError("Refusing to overwrite existing path at {} (use --force)".format(target_dir))
+        if target_dir.is_dir():
+            shutil.rmtree(target_dir)
+        else:
+            target_dir.unlink()
+        target_dir.symlink_to(source_dir)
+        return "updated"
+    if dry_run:
+        return "would_install"
+    target_dir.parent.mkdir(parents=True, exist_ok=True)
+    target_dir.symlink_to(source_dir)
+    return "installed"
+
+
+def _apply_skill_copy(target_dir, source_file, force, dry_run):
+    target_file = target_dir / "SKILL.md"
+    source_bytes = source_file.read_bytes()
+    if target_dir.is_symlink() or target_file.is_symlink():
+        if dry_run:
+            return "would_update" if force else "conflict"
+        if not force:
+            bad = target_dir if target_dir.is_symlink() else target_file
+            raise ValueError("Refusing to overwrite existing symlink at {} (use --force)".format(bad))
+        if target_dir.is_symlink():
+            target_dir.unlink()
+        elif target_file.is_symlink():
+            target_file.unlink()
+    if target_file.is_file():
+        if target_file.read_bytes() == source_bytes:
+            return "unchanged"
+        if dry_run:
+            return "would_update" if force else "conflict"
+        if not force:
+            raise ValueError("Refusing to overwrite modified skill at {} (use --force)".format(target_file))
+        target_file.write_bytes(source_bytes)
+        return "updated"
+    if dry_run:
+        return "would_install"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_file.write_bytes(source_bytes)
+    return "installed"
+
+
+def _apply_bin_link(self_path, force, dry_run):
+    bin_dir = Path(os.environ.get("AGENTWIRE_BIN_DIR") or (Path.home() / ".local" / "bin")).expanduser()
+    bin_link = bin_dir / "agentwire"
+    if bin_link.is_symlink() and bin_link.resolve() == self_path:
+        status = "unchanged"
+    elif bin_link.exists() or bin_link.is_symlink():
+        if dry_run:
+            status = "would_update" if force else "conflict"
+        elif not force:
+            raise ValueError("Refusing to overwrite existing file at {} (use --force)".format(bin_link))
+        else:
+            if bin_link.is_dir() and not bin_link.is_symlink():
+                shutil.rmtree(bin_link)
+            else:
+                bin_link.unlink()
+            bin_link.symlink_to(self_path)
+            status = "linked"
+    else:
+        if dry_run:
+            status = "would_link"
+        else:
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            bin_link.symlink_to(self_path)
+            status = "linked"
+    return {"path": str(bin_link), "target": str(self_path), "status": status}
+
+
+def do_install_skill(args):
+    self_path = Path(__file__).resolve()
+    source_dir = self_path.parent / "skills" / "agentwire"
+    source_file = source_dir / "SKILL.md"
+    if not source_file.is_file():
+        raise ValueError("Bundled skill not found at: " + str(source_file))
+    if args.all_agents and args.agent:
+        raise ValueError("Cannot combine --agent and --all-agents")
+    project_root = find_project_root(os.getcwd()) if args.scope == "project" else None
+    all_infos = [skill_target_info(agent, args.scope, project_root) for agent in SKILL_AGENT_ORDER]
+    if args.all_agents:
+        selected = list(all_infos)
+    elif args.agent:
+        wanted = []
+        for raw in args.agent:
+            for part in raw.split(","):
+                part = part.strip()
+                if not part:
+                    continue
+                canon = normalize_skill_agent(part)
+                if canon not in wanted:
+                    wanted.append(canon)
+        if not wanted:
+            raise ValueError("Supply at least one agent with --agent")
+        by_id = {info["agent"]: info for info in all_infos}
+        selected = [by_id[name] for name in wanted]
+    else:
+        selected = [info for info in all_infos if info["detected"]]
+        if not selected and not args.dry_run:
+            raise ValueError(
+                "No known agents or config folders detected for {} scope; "
+                "pass --agent <claude,codex,antigravity,agents> or --all-agents".format(args.scope)
+            )
+    deduped = []
+    by_target = {}
+    for info in selected:
+        key = os.path.abspath(info["skill_dir"])
+        if key in by_target:
+            by_target[key]["agents"].append(info["agent"])
+            continue
+        entry = dict(info, agents=[info["agent"]])
+        by_target[key] = entry
+        deduped.append(entry)
+    results = []
+    for entry in deduped:
+        target_dir = entry["skill_dir"]
+        if args.symlink:
+            status = _apply_skill_symlink(target_dir, source_dir, args.force, args.dry_run)
+        else:
+            status = _apply_skill_copy(target_dir, source_file, args.force, args.dry_run)
+        results.append({
+            "agent": entry["agent"],
+            "agents": entry["agents"],
+            "target": str(target_dir),
+            "status": status,
+        })
+    bin_info = _apply_bin_link(self_path, args.force, args.dry_run) if args.link_bin else None
+    payload = {
+        "scope": args.scope,
+        "mode": "symlink" if args.symlink else "copy",
+        "dry_run": args.dry_run,
+        "source": str(source_dir),
+        "detected": [
+            {
+                "agent": info["agent"],
+                "detected": info["detected"],
+                "folder_exists": info["folder_exists"],
+                "binary": info["binary"],
+                "reasons": info["reasons"],
+                "target": str(info["skill_dir"]),
+            }
+            for info in all_infos
+        ],
+        "results": results,
+        "bin_link": bin_info,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    print("Skill source: {} ({} scope, {} mode{})".format(
+        source_dir, args.scope, payload["mode"], ", dry-run" if args.dry_run else ""
+    ))
+    print("Detection:")
+    for item in payload["detected"]:
+        mark = "detected" if item["detected"] else "missing "
+        print("  {:11s}  {}  ({})".format(item["agent"], mark, ", ".join(item["reasons"])))
+    if results:
+        print("Targets:")
+        for item in results:
+            label = ",".join(item["agents"])
+            print("  {:11s}  {:13s}  {}".format(label, item["status"], item["target"]))
+    else:
+        print("No targets selected (nothing detected).")
+    if bin_info:
+        print("Binary link: {:13s}  {} -> {}".format(bin_info["status"], bin_info["path"], bin_info["target"]))
+    elif not shutil.which("agentwire"):
+        print("Tip: 'agentwire' is not on PATH; pass --link-bin to symlink ~/.local/bin/agentwire")
+
+
 def do_send(args):
     spec, platform = split_spec(args.session, args.platform)
     if platform in ("all", "pi") and spec in managed_pi():
@@ -461,6 +1031,19 @@ def do_send(args):
         raise ValueError("Supply a message argument or pipe one on stdin")
     if info["platform"] == "claude":
         raise ValueError("Claude Code has no verified CLI delivery path into a running session")
+    if info["platform"] == "antigravity":
+        if args.delivery is not None:
+            raise ValueError("Antigravity agentapi does not expose --delivery modes")
+        if os.environ.get("ANTIGRAVITY_LS_ADDRESS"):
+            run_agentapi(["send-message", info["id"], message])
+            return
+        if antigravity_bridge_socket().exists():
+            send_via_antigravity_bridge("send-message", {"conversation_id": info["id"], "content": message})
+            return
+        raise ValueError(
+            "Antigravity send requires ANTIGRAVITY_LS_ADDRESS (inside Antigravity) or the AgentWire bridge sidecar; "
+            "run 'agentwire install-antigravity-sidecar' and enable it in Antigravity"
+        )
     if info["platform"] == "codex":
         if args.delivery not in (None, "queue"):
             raise ValueError("Codex CLI exposes queue only; steering requires an app-server client")
@@ -489,7 +1072,7 @@ def parser():
     cli.add_argument("--host", help="SSH host alias; Python 3 is required there, no install needed")
     commands = cli.add_subparsers(dest="command", required=True)
     listing = commands.add_parser("list", help="List recent local or remote sessions")
-    listing.add_argument("--platform", choices=("all", "claude", "codex", "pi"), default="all")
+    listing.add_argument("--platform", choices=("all", "claude", "codex", "pi", "antigravity", "agy"), default="all")
     listing.add_argument("--limit", type=int, default=20)
     listing.add_argument("--offset", type=int, default=0, help="Skip this many sessions after sorting and deduplication (default: 0)")
     listing.add_argument("--all", action="store_true", help="Include Claude subagents")
@@ -497,7 +1080,7 @@ def parser():
     listing.add_argument("--desktop", action="store_true", help="Discover Claude Desktop conversations and their current transcript IDs")
     reading = commands.add_parser("read", help="Read one exact session ID or JSONL path")
     reading.add_argument("session")
-    reading.add_argument("--platform", choices=("all", "claude", "codex", "pi"), default="all")
+    reading.add_argument("--platform", choices=("all", "claude", "codex", "pi", "antigravity", "agy"), default="all")
     reading.add_argument("--last", type=int, default=10)
     reading.add_argument("--all", action="store_true", help="Show the whole session")
     reading.add_argument("--tools", action="store_true", help="Include tool calls and results")
@@ -507,12 +1090,24 @@ def parser():
     lineage.add_argument("session")
     lineage.add_argument("--platform", choices=("all", "claude"), default="all")
     lineage.add_argument("--json", action="store_true")
-    sending = commands.add_parser("send", help="Send to Codex or a managed Pi session")
+    sending = commands.add_parser("send", help="Send to Antigravity, Codex, or a managed Pi session")
     sending.add_argument("session")
     sending.add_argument("message", nargs="?")
-    sending.add_argument("--platform", choices=("all", "claude", "codex", "pi"), default="all")
+    sending.add_argument("--platform", choices=("all", "claude", "codex", "pi", "antigravity", "agy"), default="all")
     sending.add_argument("--delivery", choices=("auto", "queue", "steer", "prompt"),
-                         help="Codex: queue; Pi: auto, queue (follow-up), steer, or prompt")
+                         help="Codex: queue; Pi: auto, queue (follow-up), steer, or prompt; Antigravity: omitted")
+    commands.add_parser("antigravity-bridge", help="Run local Unix socket bridge for sending to Antigravity sessions")
+    commands.add_parser("install-antigravity-sidecar", help="Write Antigravity sidecar config for the AgentWire bridge")
+    skill_cmd = commands.add_parser("install-skill", help="Install the bundled AgentWire skill for detected coding agents")
+    skill_cmd.add_argument("--agent", action="append",
+                           help="Target agent(s): claude, codex, antigravity/agy, agents (repeatable or comma-separated); default auto-detects installed agents/folders")
+    skill_cmd.add_argument("--all-agents", action="store_true", help="Install for all known agents even if not detected")
+    skill_cmd.add_argument("--scope", choices=("user", "project"), default="user")
+    skill_cmd.add_argument("--symlink", action="store_true", help="Symlink skill directory to this checkout instead of copying SKILL.md")
+    skill_cmd.add_argument("--force", action="store_true", help="Overwrite existing modified skills or links")
+    skill_cmd.add_argument("--dry-run", action="store_true", help="Show detected agents and target paths without writing files")
+    skill_cmd.add_argument("--link-bin", action="store_true", help="Also symlink agentwire into ~/.local/bin/agentwire (or $AGENTWIRE_BIN_DIR)")
+    skill_cmd.add_argument("--json", action="store_true")
     return cli
 
 
@@ -527,6 +1122,8 @@ def run_remote(host, args):
 
 def main():
     args = parser().parse_args()
+    if hasattr(args, "platform"):
+        args.platform = normalize_platform(args.platform)
     if args.command == "list" and args.limit < 1:
         raise ValueError("--limit must be positive")
     if args.command == "list" and args.offset < 0:
@@ -536,6 +1133,12 @@ def main():
     if args.command == "send" and not args.message and not sys.stdin.isatty():
         args.message = sys.stdin.read()
     if args.host:
+        if args.command == "antigravity-bridge":
+            raise ValueError("antigravity-bridge must run locally as an Antigravity sidecar")
+        if args.command == "install-antigravity-sidecar":
+            raise ValueError("install-antigravity-sidecar must run locally on the host running Antigravity")
+        if args.command == "install-skill":
+            raise ValueError("install-skill must run locally from an agentwire checkout")
         host = args.host
         args.host = None
         return run_remote(host, args)
@@ -547,11 +1150,19 @@ def main():
         do_send(args)
     elif args.command == "lineage":
         do_lineage(args)
+    elif args.command == "antigravity-bridge":
+        do_antigravity_bridge(args)
+    elif args.command == "install-antigravity-sidecar":
+        do_install_antigravity_sidecar(args)
+    elif args.command == "install-skill":
+        do_install_skill(args)
     return 0
 
 
 def remote_main():
     args = argparse.Namespace(**_REMOTE_ARGS)
+    if hasattr(args, "platform"):
+        args.platform = normalize_platform(args.platform)
     if args.command == "list":
         do_list(args)
     elif args.command == "read":

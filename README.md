@@ -1,20 +1,24 @@
 # AgentWire
 
-A single Python 3 CLI for reading local Claude Code, Codex, and Pi JSONL sessions. It can run the same code over SSH without installing AgentWire on the remote Mac.
+A single Python 3 CLI for reading local Claude Code, Codex, Pi, and Antigravity JSONL sessions. It can run the same code over SSH without installing AgentWire on the remote Mac.
 
 ```sh
 chmod +x agentwire
 ./agentwire list
+./agentwire list --platform agy
 ./agentwire read codex:SESSION_ID
 ./agentwire read codex://threads/SESSION_ID
+./agentwire read antigravity:SESSION_ID
+./agentwire read agy:SESSION_ID
+./agentwire read conversation://SESSION_ID
 ./agentwire read /path/to/session.jsonl --last 20 --tools --json
 ./agentwire --host my-mac list --platform pi
 ./agentwire --host my-mac read pi:SESSION_ID --json
 ```
 
-Use an SSH alias from `~/.ssh/config` for `--host`. The remote Mac needs Python 3 and access to its session files; AgentWire streams itself to `python3 -` through SSH. Session IDs are exact. A path or a `platform:ID` copied from `list` works for `read` and `send`. `read` shows the last 10 conversation messages by default; `--all` shows the whole session. `list --all` includes Claude subagents. JSON output is available for `list` and `read`.
+Use an SSH alias from `~/.ssh/config` for `--host`. The remote Mac needs Python 3 and access to its session files; AgentWire streams itself to `python3 -` through SSH. Session IDs are exact. A path or a `platform:ID` copied from `list` works for `read` and `send` (`agy:` is a shorthand alias for `antigravity:`). `read` shows the last 10 conversation messages by default; `--all` shows the whole session. `list --all` includes Claude subagents. JSON output is available for `list` and `read`.
 
-Messages can be sent to Codex through `codex queue` and to managed Pi sessions through `pi-mesh send`:
+Messages can be sent to Codex through `codex queue`, to managed Pi sessions through `pi-mesh send`, and to Antigravity sessions through `agentapi send-message` (or the optional `AgentWire Bridge` sidecar):
 
 ```sh
 ./agentwire send codex:SESSION_ID 'Please check the failing test'
@@ -22,11 +26,38 @@ Messages can be sent to Codex through `codex queue` and to managed Pi sessions t
 ./agentwire send pi:MANAGED_SESSION_ID 'Check this now' --delivery steer
 ./agentwire send pi:MANAGED_SESSION_ID 'Check this afterward' --delivery queue
 printf '%s' 'Please summarize your work' | ./agentwire --host my-mac send pi:MANAGED_SESSION_ID
+./agentwire send agy:SESSION_ID 'Please check this next'
 ```
 
 The corresponding CLI must be installed where the session runs. Codex sends use `codex queue`; its CLI does not expose steering, so `--delivery steer` fails for Codex. Pi sends require a pi-mesh managed session; `--delivery queue` maps to pi-mesh `follow-up`, while `steer` guides active work. Pi's default `auto` follows up during active work. An unmanaged Pi transcript is read-only. Claude Code transcripts are read-only because a safe CLI command for delivering into an already running Claude session has not been verified. AgentWire never edits a transcript directly.
 
 Run the small format and SSH transport check with `python3 -m unittest -q test_agentwire.py`.
+
+## Agent skill
+
+A canonical `SKILL.md` for Claude Code, Codex, and Antigravity is bundled at [skills/agentwire/SKILL.md](skills/agentwire/SKILL.md). Install it for all detected agents on this machine (checking both existing config folders and binaries on `PATH`):
+
+```sh
+./agentwire install-skill --dry-run
+./agentwire install-skill --symlink --link-bin
+```
+
+- Auto-detection checks Claude Code (`~/.claude` / `claude`), Codex (`~/.codex` / `codex`), Antigravity (`~/.gemini/config` / `~/.gemini/antigravity` / `agentapi` / `agy`), and `~/.agents`.
+- Use `--symlink` to link each agent's skill directory back to `skills/agentwire` (central single source of truth), or omit it to copy `SKILL.md`.
+- Use `--link-bin` to symlink `agentwire` into `~/.local/bin/agentwire` (or `$AGENTWIRE_BIN_DIR`) so every agent can call `agentwire` directly on `PATH`.
+- Use `--agent <claude,codex,antigravity,agents>` or `--all-agents` to override detection, `--scope project` to install into a repository instead of your home directory, and `--force` to overwrite modified files or existing links.
+
+## Antigravity sessions and bridge
+
+Antigravity transcripts are discovered under `~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript_full.jsonl` (falling back to `transcript.jsonl`), as well as `~/.gemini/antigravity-cli/brain/...` and `~/.gemini/antigravity-ide/brain/...`. Set `ANTIGRAVITY_HOME` to override the Antigravity root (which looks under `$ANTIGRAVITY_HOME/brain/` and `$ANTIGRAVITY_HOME/bin/agentapi`). `agy` is accepted anywhere `antigravity` is accepted (`--platform agy`, `agy:ID`), alongside `conversation://ID` links.
+
+`agentapi` only runs directly when `ANTIGRAVITY_LS_ADDRESS` is set in the environment (for example, inside an Antigravity agent session or sidecar). To send from an external terminal or over `--host` SSH:
+
+```sh
+./agentwire install-antigravity-sidecar
+```
+
+This writes `~/.gemini/config/sidecars/agentwire-bridge/sidecar.json` without modifying `config.json`. Enable **AgentWire Bridge** in Antigravity's Automations / Sidecars settings; it runs `agentwire antigravity-bridge` with `ANTIGRAVITY_LS_ADDRESS` and listens on `~/.gemini/antigravity/agentwire-bridge.sock` (`AGENTWIRE_ANTIGRAVITY_BRIDGE_SOCKET` overrides the socket path). Antigravity `send` rejects `--delivery` because `agentapi` does not expose delivery modes.
 
 ## Recent sessions and pagination
 
