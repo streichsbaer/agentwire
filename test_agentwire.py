@@ -736,6 +736,20 @@ class AttributionTest(unittest.TestCase):
     def read(self, *args):
         return json.loads(self.run_cli("read", *args, "--json"))["messages"]
 
+    def test_pi_failed_turns_show_as_errors(self):
+        path = write_jsonl(self.home / ".pi/agent/sessions/p/demo_pi-err.jsonl", [
+            {"type": "session", "id": "pi-err", "cwd": "/tmp"},
+            {"type": "message", "id": "a", "parentId": None, "message": {"role": "user", "content": [{"type": "text", "text": "first"}]}},
+            {"type": "message", "id": "b", "parentId": "a", "message": {"role": "assistant", "content": [], "stopReason": "error", "errorMessage": "auth expired"}},
+            {"type": "message", "id": "c", "parentId": "b", "message": {"role": "user", "content": [{"type": "text", "text": "second"}]}},
+            {"type": "message", "id": "d", "parentId": "c", "message": {"role": "assistant", "content": [{"type": "text", "text": "partial"}], "stopReason": "aborted"}},
+        ])
+        messages = self.read(str(path), "--all")
+        self.assertEqual([(m["role"], m["text"]) for m in messages],
+                         [("user", "first"), ("error", "auth expired"), ("user", "second"),
+                          ("assistant", "partial"), ("error", "Turn aborted")])
+        self.assertEqual(messages[1]["recorded_role"], "assistant")
+
     def test_claude_roles_queued_prompts_and_peers(self):
         def row(uuid, parent, kind="user", content="", **extra):
             return dict(type=kind, uuid=uuid, parentUuid=parent, message={"content": content}, **extra)

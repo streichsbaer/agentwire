@@ -610,6 +610,10 @@ def pi_messages(path, show_tools):
                 for block in message["content"]:
                     if isinstance(block, dict) and block.get("type") == "toolCall":
                         add(out, "tool_call", json.dumps(block.get("arguments", {}), ensure_ascii=False), row.get("timestamp"), block.get("name"))
+            # A failed or aborted turn often has no content, only stopReason and errorMessage.
+            if role == "assistant" and message.get("stopReason") in ("error", "aborted"):
+                add(out, "error", message.get("errorMessage") or "Turn " + message["stopReason"],
+                    row.get("timestamp"), recorded_role="assistant")
         elif role == "toolResult" and show_tools:
             add(out, "tool_result", text_parts(message.get("content")), row.get("timestamp"), message.get("toolName"))
     return out

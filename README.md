@@ -79,7 +79,7 @@ A transcript's recorded `user` role means "input to the model", which includes t
 | `notification` | Background task results and other app-routed events |
 | `context` | Harness-injected text, such as `<system-reminder>`, `<environment_context>` or AGENTS.md instructions |
 | `summary` | A Claude compaction summary standing in for earlier history |
-| `error` | An Antigravity turn that failed |
+| `error` | A turn that failed or was aborted (Antigravity, Pi) |
 | `tool_call`, `tool_result` | Tool traffic, shown with `--tools` |
 
 Injected text is recognised only as complete envelopes with known tags at the start of a message, so a person quoting a tag mid-message keeps their text, but a pasted complete envelope will be labelled `context`. JSON adds `recorded_role` when the label differs from what the transcript recorded. `--last N` counts only `user`, `assistant` and `agent` turns. Antigravity retries rewrite earlier steps; AgentWire keeps the retried attempt and drops the failed one.
