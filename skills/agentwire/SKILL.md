@@ -115,7 +115,8 @@ monthly summary, or a custom report. Needs AgentWire 0.3.0 or newer.
      **Blocked or waiting**. Outcomes, not activity.
    - `narrative`: a few sentences per project.
    Use only what the digest supports and say when something is unclear. Never copy
-   secrets, tokens or personal data into the report.
+   secrets, tokens or personal data into the report. Then keep it private like the
+   other files in the folder: `chmod 600 report.md`.
 5. Show the user the report and its folder.
 
 Profiles live in `~/.agentwire/reports/profiles/`. Create or change one only when the

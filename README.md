@@ -88,7 +88,7 @@ Each run writes a folder such as `~/.agentwire/reports/2026-11-30_daily/` (set `
 | `digest.md` | Per project and session, your requests in the window with the agent's final reply to each, shortened |
 | `sources.json` | Every session included (platform, ID, path, project, first and last activity, message counts), the window, filters, limits, and earlier reports inside the window |
 | `profile.md` | A copy of the profile used for this run |
-| `report.md` | Written by the agent, not by AgentWire |
+| `report.md` | Written by the agent, not by AgentWire; the skill has the agent set it to mode 600 |
 
 Windows follow your local time zone: `day` is a calendar day, `week` runs Monday to Sunday, `month` is a calendar month, all ending now at the latest. Only messages timestamped inside the window count, so a long-running session contributes just that period's work. Harness-injected context, notifications, subagents and Codex inter-agent messages whose content is stored encrypted are left out. Projects come from each session's working folder; for Antigravity, AgentWire reads the workspace and title from Antigravity's `conversation_summaries.db` (read-only). Claude history from before a compaction is included, and messages copied into a newer transcript by a rewind or fork count once. Each session shows its first turn and its latest ones, up to 20 turns for a day, 12 for a week and 8 for a month (`--max-turns` changes this).
 
