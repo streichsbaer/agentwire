@@ -1189,7 +1189,9 @@ def _apply_bin_link(self_path, force, dry_run):
             bin_dir.mkdir(parents=True, exist_ok=True)
             bin_link.symlink_to(self_path)
             status = "linked"
-    return {"path": str(bin_link), "target": str(self_path), "status": status}
+    path_dirs = {str(Path(entry).expanduser().resolve()) for entry in os.environ.get("PATH", "").split(os.pathsep) if entry}
+    on_path = str(bin_dir.resolve()) in path_dirs
+    return {"path": str(bin_link), "target": str(self_path), "status": status, "on_path": on_path}
 
 
 def do_install_skill(args):
@@ -1313,8 +1315,15 @@ def do_install_skill(args):
             print("  {:11s}  {:13s}  {}".format(label, item["status"], item["target"]))
     else:
         print("No targets selected (nothing detected).")
+    if any(item["status"] == "conflict" for item in results):
+        print("Some targets differ from the bundled skill (often an older copy); review them, then rerun with --force"
+              " to replace them. --force never deletes a folder holding anything besides SKILL.md.")
     if bin_info:
         print("Binary link: {:13s}  {} -> {}".format(bin_info["status"], bin_info["path"], bin_info["target"]))
+        if not bin_info["on_path"]:
+            folder = str(Path(bin_info["path"]).parent)
+            print("Warning: {} is not on PATH, so agents cannot run 'agentwire' by name. Add it in your shell"
+                  " profile (e.g. ~/.zshrc): export PATH=\"{}:$PATH\"".format(folder, folder))
     elif not shutil.which("agentwire"):
         print("Tip: 'agentwire' is not on PATH; pass --link-bin to symlink ~/.local/bin/agentwire")
 

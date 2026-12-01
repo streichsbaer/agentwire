@@ -660,6 +660,9 @@ class SkillInstallTest(unittest.TestCase):
         target_file = self.home / ".claude" / "skills" / "agentwire" / "SKILL.md"
         target_file.write_text("locally modified\n", encoding="utf-8")
         self.command("install-skill", "--agent", "claude", error="Refusing to overwrite modified skill")
+        hint = self.command("install-skill", "--agent", "claude", "--dry-run")
+        self.assertIn("conflict", hint)
+        self.assertIn("rerun with --force", hint)
 
         forced = json.loads(self.command("install-skill", "--agent", "claude", "--force", "--json"))
         self.assertEqual(forced["results"][0]["status"], "updated")
@@ -701,6 +704,14 @@ class SkillInstallTest(unittest.TestCase):
 
         bin_again = json.loads(self.command("install-skill", "--agent", "agy", "--link-bin", "--json"))
         self.assertEqual(bin_again["bin_link"]["status"], "unchanged")
+        self.assertFalse(bin_again["bin_link"]["on_path"])
+        warned = self.command("install-skill", "--agent", "agy", "--link-bin", "--dry-run")
+        self.assertIn("is not on PATH", warned)
+        self.assertIn('export PATH="' + str(bin_link.parent) + ':$PATH"', warned)
+        self.env["PATH"] = str(bin_link.parent) + os.pathsep + str(self.fake_bin)
+        quiet = self.command("install-skill", "--agent", "agy", "--link-bin", "--dry-run")
+        self.assertNotIn("is not on PATH", quiet)
+        self.env["PATH"] = str(self.fake_bin)
 
         bin_link.unlink()
         bin_link.write_text("#!/bin/sh\n")

@@ -96,7 +96,8 @@ A canonical `SKILL.md` for Claude Code, Codex, and Antigravity is bundled at [sk
 
 - Auto-detection checks Claude Code (`~/.claude` / `claude`), Codex (`~/.codex` / `codex`), Antigravity (`~/.gemini/config` / `~/.gemini/antigravity` / `agentapi` / `agy`), and `~/.agents`.
 - Use `--symlink` to link each agent's skill directory back to `skills/agentwire` (central single source of truth), or omit it to copy `SKILL.md`.
-- Use `--link-bin` to symlink `agentwire` into `~/.local/bin/agentwire` (or `$AGENTWIRE_BIN_DIR`) so every agent can call `agentwire` directly on `PATH`.
+- Use `--link-bin` to symlink `agentwire` into `~/.local/bin/agentwire` (or `$AGENTWIRE_BIN_DIR`) so every agent can call `agentwire` directly on `PATH`. If that folder is not on your `PATH`, `install-skill` says so and prints the line to add to your shell profile; it never edits shell files.
+- `--dry-run` shows what would change. A `conflict` usually means an older copy of the skill; rerun with `--force` to replace it.
 - Use `--agent <claude,codex,antigravity,agents>` or `--all-agents` to override detection, `--scope project` to install into the enclosing Git repository (or the current folder outside one, never your home folder) instead of your home directory, and `--force` to overwrite modified files or existing links.
 - `--force` never deletes a directory with other content: a skill folder holding anything besides `SKILL.md`, or a directory where the `agentwire` link would go, is left alone with an error. Targets that resolve to the bundled skill source are refused.
 
