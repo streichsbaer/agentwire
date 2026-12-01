@@ -660,6 +660,11 @@ class SkillInstallTest(unittest.TestCase):
         target_file = self.home / ".claude" / "skills" / "agentwire" / "SKILL.md"
         target_file.write_text("locally modified\n", encoding="utf-8")
         self.command("install-skill", "--agent", "claude", error="Refusing to overwrite modified skill")
+        both = json.loads(self.command("install-skill", "--agent", "codex,agents", "--dry-run", "--json"))
+        self.assertEqual(len(both["warnings"]), 1)
+        self.assertIn("Codex also reads .agents/skills", both["warnings"][0])
+        linked = json.loads(self.command("install-skill", "--agent", "codex,agents", "--symlink", "--dry-run", "--json"))
+        self.assertEqual(linked["warnings"], [])
         hint = self.command("install-skill", "--agent", "claude", "--dry-run")
         self.assertIn("conflict", hint)
         self.assertIn("rerun with --force", hint)
