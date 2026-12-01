@@ -1252,6 +1252,7 @@ class ReportTest(unittest.TestCase):
         self.assertTrue((self.home / "elsewhere" / "digest.md").is_file())
         listing = self.run_cli("report", "--list-profiles")
         self.assertIn("alpha-only", listing)
+        self.run_cli("report", "standup", error="is a style, not a profile: use 'daily'")
         self.run_cli("report", "Bad Name", error="Profile names use")
         self.assertIn("Create", self.run_cli("report", "missing", error="No profile"))
         self.run_cli("--host", "test", "report", error="report runs locally")

@@ -20,7 +20,7 @@ Session formats are observed app internals, not public APIs, so a harness releas
 Clone the repository, then optionally install the agent skill and put `agentwire` on your `PATH`:
 
 ```sh
-git clone --branch v0.3.0 https://github.com/streichsbaer/agentwire.git
+git clone --branch v0.3.1 https://github.com/streichsbaer/agentwire.git
 cd agentwire
 ./agentwire install-skill --dry-run
 ./agentwire install-skill --symlink --link-bin
@@ -30,7 +30,7 @@ For the CLI alone, download the single file from a release tag and compare its S
 
 ```sh
 mkdir -p ~/.local/bin
-curl -fsSL -o ~/.local/bin/agentwire https://raw.githubusercontent.com/streichsbaer/agentwire/v0.3.0/agentwire
+curl -fsSL -o ~/.local/bin/agentwire https://raw.githubusercontent.com/streichsbaer/agentwire/v0.3.1/agentwire
 shasum -a 256 ~/.local/bin/agentwire
 chmod +x ~/.local/bin/agentwire
 agentwire --version

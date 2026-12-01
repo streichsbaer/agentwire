@@ -18,7 +18,7 @@ import subprocess
 import sys
 
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 PLATFORM_ALIASES = {"agy": "antigravity"}
 
@@ -1519,6 +1519,9 @@ def load_profile(name):
         if not path.exists():
             _write_private(path, profile_text(period, style, focus))
     path = folder / (name + ".md")
+    if not path.is_file() and name in REPORT_STYLES:
+        raise ValueError("{!r} is a style, not a profile: use 'daily' for a stand-up, or a profile whose style is {}".format(
+            name, name))
     if not path.is_file():
         known = sorted(item.stem for item in folder.glob("*.md"))
         raise ValueError("No profile {!r}. Create {} (copy daily.md as a start); available: {}".format(

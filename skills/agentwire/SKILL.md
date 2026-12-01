@@ -30,14 +30,14 @@ unasked. It needs Python 3.9 or newer and nothing else. Either:
 
 ```sh
 # CLI plus this skill for each detected agent, pinned to a release
-git clone --branch v0.3.0 https://github.com/streichsbaer/agentwire.git
+git clone --branch v0.3.1 https://github.com/streichsbaer/agentwire.git
 cd agentwire
 ./agentwire install-skill --dry-run
 ./agentwire install-skill --symlink --link-bin
 
 # or the CLI alone (compare its SHA-256 with the release notes)
 mkdir -p ~/.local/bin
-curl -fsSL -o ~/.local/bin/agentwire https://raw.githubusercontent.com/streichsbaer/agentwire/v0.3.0/agentwire
+curl -fsSL -o ~/.local/bin/agentwire https://raw.githubusercontent.com/streichsbaer/agentwire/v0.3.1/agentwire
 chmod +x ~/.local/bin/agentwire
 shasum -a 256 ~/.local/bin/agentwire
 ```
@@ -97,11 +97,15 @@ Platform delivery rules:
 Use this when the user asks what they worked on: a stand-up, a daily, weekly or
 monthly summary, or a custom report. Needs AgentWire 0.3.0 or newer.
 
-1. Pick the profile: `daily`, `weekly`, `monthly`, or one the user names
-   (`agentwire report --list-profiles`). For a morning stand-up about yesterday, add
-   `--date yesterday`. For another span, use `--since YYYY-MM-DD [--until YYYY-MM-DD]`.
+1. Pick the profile: `daily` for a stand-up or daily report, `weekly`, `monthly`, or
+   one the user names (`agentwire report --list-profiles`). `standup` and `narrative`
+   are styles set inside a profile, not profile names. For a stand-up about yesterday,
+   add `--date yesterday`. For another span, use `--since YYYY-MM-DD [--until YYYY-MM-DD]`.
 2. Run `agentwire report <profile> [--date ...] [--project TEXT]`. It prints the run
-   folder, under `~/.agentwire/reports/` by default.
+   folder, under `~/.agentwire/reports/` by default. Keep that default (no `--out`)
+   unless the user asks for another place: weekly and monthly reports find the saved
+   dailies there. If your sandbox cannot write it, tell the user instead of working
+   around it.
 3. In that folder, read `profile.md` (period, style and the user's focus), then
    `sources.json` and `digest.md`. If `sources.json` lists `earlier_reports`, read
    those first and use the digest for what they miss. A digest can be large; read it
