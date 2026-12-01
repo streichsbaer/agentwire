@@ -4,8 +4,9 @@ description: >-
   Use AgentWire to list, read, inspect lineage of, and send messages to local or
   remote coding-agent sessions (Claude Code, Codex, Pi, and Antigravity / agy).
   Activate when the user shares a session ID/link (claude:, codex://threads/,
-  pi:, agy:, conversation://) or asks to check, read, or message another agent
-  session.
+  pi:, agy:, conversation://), asks to check, read, or message another agent
+  session, or asks what they worked on: a stand-up, a daily, weekly or monthly
+  report, or a custom report across their agent sessions.
 ---
 
 # AgentWire
@@ -15,7 +16,7 @@ Antigravity (`agy`) sessions locally or over SSH (`--host`).
 
 ## Check Availability
 
-This skill expects AgentWire 0.2.0 or newer; the roles below depend on it. Check first:
+This skill expects AgentWire 0.2.0 or newer (0.3.0 for reports); the roles below depend on it. Check first:
 
 ```sh
 command -v agentwire && agentwire --version
@@ -23,20 +24,20 @@ command -v agentwire && agentwire --version
 
 If it is not on `PATH`, try `~/.local/bin/agentwire` or a path the user gave you.
 
-If AgentWire is missing or older than 0.2.0, tell the user and propose installing it
+If AgentWire is missing or too old, tell the user and propose installing it
 from https://github.com/streichsbaer/agentwire. Wait for their yes; never install it
 unasked. It needs Python 3.9 or newer and nothing else. Either:
 
 ```sh
 # CLI plus this skill for each detected agent, pinned to a release
-git clone --branch v0.2.1 https://github.com/streichsbaer/agentwire.git
+git clone --branch v0.3.0 https://github.com/streichsbaer/agentwire.git
 cd agentwire
 ./agentwire install-skill --dry-run
 ./agentwire install-skill --symlink --link-bin
 
 # or the CLI alone (compare its SHA-256 with the release notes)
 mkdir -p ~/.local/bin
-curl -fsSL -o ~/.local/bin/agentwire https://raw.githubusercontent.com/streichsbaer/agentwire/v0.2.1/agentwire
+curl -fsSL -o ~/.local/bin/agentwire https://raw.githubusercontent.com/streichsbaer/agentwire/v0.3.0/agentwire
 chmod +x ~/.local/bin/agentwire
 shasum -a 256 ~/.local/bin/agentwire
 ```
@@ -90,6 +91,33 @@ Platform delivery rules:
 - **Pi**: requires a `pi-mesh` managed session. Supports `--delivery auto|queue|steer|prompt`.
 - **Antigravity (`agy:` / `antigravity:`)**: omit `--delivery`. Works directly inside Antigravity processes (`ANTIGRAVITY_LS_ADDRESS` set), or from external terminals / SSH when the **AgentWire Bridge** sidecar is enabled (`agentwire install-antigravity-sidecar`).
 - **Claude Code**: read-only (`send` is unsupported).
+
+## Reports
+
+Use this when the user asks what they worked on: a stand-up, a daily, weekly or
+monthly summary, or a custom report. Needs AgentWire 0.3.0 or newer.
+
+1. Pick the profile: `daily`, `weekly`, `monthly`, or one the user names
+   (`agentwire report --list-profiles`). For a morning stand-up about yesterday, add
+   `--date yesterday`. For another span, use `--since YYYY-MM-DD [--until YYYY-MM-DD]`.
+2. Run `agentwire report <profile> [--date ...] [--project TEXT]`. It prints the run
+   folder, under `~/.agentwire/reports/` by default.
+3. In that folder, read `profile.md` (period, style and the user's focus), then
+   `sources.json` and `digest.md`. If `sources.json` lists `earlier_reports`, read
+   those first and use the digest for what they miss. A digest can be large; read it
+   in parts.
+4. Write `report.md` in the same folder, following the profile's focus:
+   - `standup`: per project, short bullets under **Done**, **In progress** and
+     **Blocked or waiting**. Outcomes, not activity.
+   - `narrative`: a few sentences per project.
+   Use only what the digest supports and say when something is unclear. Never copy
+   secrets, tokens or personal data into the report.
+5. Show the user the report and its folder.
+
+Profiles live in `~/.agentwire/reports/profiles/`. Create or change one only when the
+user asks: copy `daily.md`, then edit `period` (day, week or month), `style`
+(standup or narrative), `include`/`exclude` (comma-separated text matched against
+project folders) and the focus text below the header.
 
 ## Remote Hosts over SSH
 

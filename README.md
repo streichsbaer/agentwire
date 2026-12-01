@@ -2,7 +2,7 @@
 
 Let your coding agents read each other's sessions and send each other messages, across Claude Code, Codex, Pi and Antigravity, on this Mac or on another one over SSH.
 
-AgentWire is one Python file with no dependencies. An agent (or you) can list recent sessions, read what another agent was asked and what it answered, follow Claude Desktop rewinds to the current branch, and queue a message into a running Codex, Pi or Antigravity session. A bundled agent skill teaches Claude Code, Codex and Antigravity to do this on their own when you paste a session link.
+AgentWire is one Python file with no dependencies. An agent (or you) can list recent sessions, read what another agent was asked and what it answered, follow Claude Desktop rewinds to the current branch, queue a message into a running Codex, Pi or Antigravity session, and collect a day's, week's or month's work into a report for your stand-up. A bundled agent skill teaches Claude Code, Codex and Antigravity to do this on their own when you paste a session link.
 
 | Agent | List and read | Send |
 | --- | --- | --- |
@@ -20,7 +20,7 @@ Session formats are observed app internals, not public APIs, so a harness releas
 Clone the repository, then optionally install the agent skill and put `agentwire` on your `PATH`:
 
 ```sh
-git clone --branch v0.2.1 https://github.com/streichsbaer/agentwire.git
+git clone --branch v0.3.0 https://github.com/streichsbaer/agentwire.git
 cd agentwire
 ./agentwire install-skill --dry-run
 ./agentwire install-skill --symlink --link-bin
@@ -30,7 +30,7 @@ For the CLI alone, download the single file from a release tag and compare its S
 
 ```sh
 mkdir -p ~/.local/bin
-curl -fsSL -o ~/.local/bin/agentwire https://raw.githubusercontent.com/streichsbaer/agentwire/v0.2.1/agentwire
+curl -fsSL -o ~/.local/bin/agentwire https://raw.githubusercontent.com/streichsbaer/agentwire/v0.3.0/agentwire
 shasum -a 256 ~/.local/bin/agentwire
 chmod +x ~/.local/bin/agentwire
 agentwire --version
@@ -49,6 +49,7 @@ agentwire read conversation://SESSION_ID
 agentwire read /path/to/session.jsonl --last 20 --tools --json
 agentwire --host my-mac list --platform pi
 agentwire --host my-mac read pi:SESSION_ID --json
+agentwire report daily --date yesterday
 ```
 
 Without `--link-bin`, run `./agentwire` from the checkout instead. Use an SSH alias from `~/.ssh/config` for `--host`. The remote Mac needs Python 3 and access to its session files; AgentWire streams itself to `python3 -` through SSH. Session IDs are exact. A path or a `platform:ID` copied from `list` works for `read` and `send` (`agy:` is a shorthand alias for `antigravity:`). `read` shows the last 10 conversation messages by default; `--all` shows the whole session. `list --all` includes Claude and Codex subagents. JSON output is available for `list`, `read` and `lineage`.
@@ -67,6 +68,43 @@ agentwire send agy:SESSION_ID 'Please check this next'
 The corresponding CLI must be installed where the session runs. Codex sends use `codex queue`; its CLI does not expose steering, so `--delivery steer` fails for Codex. Pi sends require a pi-mesh managed session; `--delivery queue` maps to pi-mesh `follow-up`, while `steer` guides active work. Pi's default `auto` follows up during active work. An unmanaged Pi transcript is read-only. Claude Code transcripts are read-only because a safe CLI command for delivering into an already running Claude session has not been verified. AgentWire never edits a transcript directly.
 
 `send` looks for `codex` and `pi-mesh` on `PATH`, then in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`, because a non-interactive SSH shell often has only `/usr/bin:/bin` on its `PATH`. Set `AGENTWIRE_CODEX` or `AGENTWIRE_PI_MESH` to an executable's path to choose one explicitly, or `AGENTWIRE_TOOL_DIRS` (a `:`-separated list) to replace the fallback folders. With `--host`, set these on the remote machine.
+
+## Reports
+
+`agentwire report` collects every session that was active in a period, across all four agents on this machine, so an agent can write a stand-up note or a weekly or monthly summary from it:
+
+```sh
+agentwire report daily --date yesterday
+agentwire report weekly
+agentwire report monthly --date 2026-11-01
+agentwire report daily --since 2026-11-24 --until 2026-11-28 --project api
+agentwire report --list-profiles
+```
+
+Each run writes a folder such as `~/.agentwire/reports/2026-11-30_daily/` (set `AGENTWIRE_REPORTS_DIR` or `--out` to change it):
+
+| File | Contents |
+| --- | --- |
+| `digest.md` | Per project and session, your requests in the window with the agent's final reply to each, shortened |
+| `sources.json` | Every session included (platform, ID, path, project, first and last activity, message counts), the window, filters, limits, and earlier reports inside the window |
+| `profile.md` | A copy of the profile used for this run |
+| `report.md` | Written by the agent, not by AgentWire |
+
+Windows follow your local time zone: `day` is a calendar day, `week` runs Monday to Sunday, `month` is a calendar month, all ending now at the latest. Only messages timestamped inside the window count, so a long-running session contributes just that period's work. Harness-injected context, notifications and subagents are left out. Claude history from before a compaction is included, and messages copied into a newer transcript by a rewind or fork count once. Each session shows its first turn and its latest ones, up to 20 turns for a day, 12 for a week and 8 for a month (`--max-turns` changes this).
+
+Profiles live in `~/.agentwire/reports/profiles/`. `daily`, `weekly` and `monthly` are created on first use; add your own by copying one:
+
+```markdown
+---
+period: week
+style: narrative
+include: api, billing
+exclude: scratch
+---
+What shipped for the customer this week, decisions they need to know about, and open questions.
+```
+
+`style` is `standup` (done, in progress, blocked) or `narrative`. `include` and `exclude` match text in project folders. The text below the header tells the agent what you care about. The bundled skill tells agents how to turn the digest into `report.md`. Report folders are private to your user (mode 700), and `report` runs only on the machine whose sessions it reads.
 
 ## Who said what
 

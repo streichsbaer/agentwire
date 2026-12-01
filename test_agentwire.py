@@ -1133,5 +1133,132 @@ class BridgeOwnershipTest(unittest.TestCase):
                 time.sleep(0.05)
 
 
+class ReportTest(unittest.TestCase):
+    """agentwire report: window filtering, de-duplication, profiles and the run folder."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name)
+        self.reports = self.home / "reports"
+        self.env = dict(os.environ, HOME=str(self.home), CLAUDE_CONFIG_DIR=str(self.home / ".claude"),
+                        CODEX_HOME=str(self.home / ".codex"), AGENTWIRE_REPORTS_DIR=str(self.reports),
+                        CLAUDE_DESKTOP_SESSIONS_DIR=str(self.home / "no-desktop"),
+                        ANTIGRAVITY_HOME=str(self.home / "no-antigravity"), TZ="Asia/Bangkok")
+        # Bangkok is UTC+7 all year, so 2026-11-30 runs from 2026-11-29T17:00Z to 2026-11-30T17:00Z.
+
+        def claude(ident, parent, kind, text, at, **extra):
+            return dict(type=kind, uuid=ident, parentUuid=parent, timestamp=at, cwd="/work/alpha",
+                        message={"role": kind, "content": text}, **extra)
+
+        history = [
+            claude("u1", None, "user", "before the window", "2026-11-29T16:30:00.000Z"),
+            claude("a1", "u1", "assistant", "early reply", "2026-11-29T16:31:00.000Z"),
+            claude("u2", "a1", "user", "plan the release", "2026-11-30T02:00:00.000Z"),
+            claude("c1", "u2", "user", "<system-reminder>context-marker</system-reminder>", "2026-11-30T02:01:00.000Z"),
+            claude("a2", "c1", "assistant", "release planned", "2026-11-30T02:05:00.000Z"),
+        ]
+        write_jsonl(self.home / ".claude/projects/p/claude-a.jsonl", history + [
+            {"type": "system", "subtype": "compact_boundary", "uuid": "b1", "parentUuid": None,
+             "logicalParentUuid": "a2", "timestamp": "2026-11-30T05:00:00.000Z"},
+            claude("s1", "b1", "user", "summary of earlier work", "2026-11-30T05:00:01.000Z", isCompactSummary=True),
+            claude("u3", "s1", "user", "ship it", "2026-11-30T06:00:00.000Z"),
+            claude("a3", "u3", "assistant", "shipped", "2026-11-30T06:01:00.000Z"),
+        ])
+        # An older transcript holding the same history (as after a rewind) must not count it twice.
+        # The newest transcript owns shared messages, so make the copy older.
+        copy = write_jsonl(self.home / ".claude/projects/p/claude-b.jsonl", history)
+        older = (self.home / ".claude/projects/p/claude-a.jsonl").stat().st_mtime - 60
+        os.utime(copy, (older, older))
+        meta = {"timestamp": "2026-11-30T03:00:00.000Z", "type": "session_meta"}
+        write_jsonl(self.home / ".codex/sessions/2026/11/30/rollout-codex-main.jsonl", [
+            dict(meta, payload={"id": "codex-main", "cwd": "/work/beta"}),
+            {"timestamp": "2026-11-30T03:00:00.000Z", "type": "response_item",
+             "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "fix the bug"}]}},
+            {"timestamp": "2026-11-30T03:10:00.000Z", "type": "response_item",
+             "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "fixed"}]}},
+        ])
+        write_jsonl(self.home / ".codex/sessions/2026/11/30/rollout-codex-sub.jsonl", [
+            dict(meta, payload={"id": "codex-sub", "cwd": "/work/beta", "source": {"subagent": {"name": "x"}}}),
+            {"timestamp": "2026-11-30T03:05:00.000Z", "type": "response_item",
+             "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "subagent work"}]}},
+        ])
+        write_jsonl(self.home / ".pi/agent/sessions/p/demo_pi-r.jsonl", [
+            {"type": "session", "id": "pi-r", "cwd": "/work/gamma", "timestamp": "2026-11-30T10:00:00.000Z"},
+            {"type": "message", "id": "m1", "parentId": None, "timestamp": "2026-11-30T10:00:00.000Z",
+             "message": {"role": "user", "content": [{"type": "text", "text": "write the docs"}]}},
+        ])
+
+    def run_cli(self, *args, error=None):
+        result = subprocess.run([sys.executable, str(CLI), *args], env=self.env, text=True, capture_output=True)
+        if error:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(error, result.stderr)
+            return result.stderr
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def report(self, *args):
+        return json.loads(self.run_cli("report", *args, "--json"))
+
+    def test_daily_window_roles_duplicates_and_compaction(self):
+        data = self.report("daily", "--date", "2026-11-30")
+        folder = Path(data["folder"])
+        self.assertEqual(folder, self.reports / "2026-11-30_daily")
+        self.assertEqual(data["window"]["since"], "2026-11-30T00:00:00+07:00")
+        self.assertEqual(data["totals"], {"sessions": 3, "projects": 3, "requests": 4})
+        self.assertEqual(sorted(item["platform"] for item in data["sessions"]), ["claude", "codex", "pi"])
+        self.assertGreaterEqual(data["skipped"]["duplicate_messages"], 2)
+        digest = (folder / "digest.md").read_text()
+        for expected in ("plan the release", "release planned", "ship it", "fix the bug", "write the docs"):
+            self.assertIn(expected, digest)
+        self.assertEqual(digest.count("plan the release"), 1)
+        for absent in ("before the window", "context-marker", "summary of earlier work", "subagent work"):
+            self.assertNotIn(absent, digest)
+        # read still starts at the compaction summary; only report crosses it.
+        read = self.run_cli("read", str(self.home / ".claude/projects/p/claude-a.jsonl"), "--all")
+        self.assertNotIn("plan the release", read)
+
+    def test_run_folder_profiles_and_permissions(self):
+        data = self.report("daily", "--date", "2026-11-30")
+        folder = Path(data["folder"])
+        self.assertEqual(sorted(path.name for path in folder.iterdir()), ["digest.md", "profile.md", "sources.json"])
+        self.assertEqual(stat_mode(folder), 0o700)
+        self.assertEqual(stat_mode(folder / "digest.md"), 0o600)
+        profiles = self.reports / "profiles"
+        self.assertEqual(sorted(path.stem for path in profiles.glob("*.md")), ["daily", "monthly", "weekly"])
+        self.assertEqual((folder / "profile.md").read_text(), (profiles / "daily.md").read_text())
+        (profiles / "alpha-only.md").write_text("---\nperiod: day\nstyle: narrative\ninclude: alpha\n---\nOnly alpha.\n")
+        custom = self.report("alpha-only", "--date", "2026-11-30")
+        self.assertEqual([item["project"] for item in custom["sessions"]], ["/work/alpha"])
+        self.assertEqual(custom["profile"]["style"], "narrative")
+        flagged = self.report("daily", "--date", "2026-11-30", "--project", "beta", "--out", str(self.home / "elsewhere"))
+        self.assertEqual([item["platform"] for item in flagged["sessions"]], ["codex"])
+        self.assertTrue((self.home / "elsewhere" / "digest.md").is_file())
+        listing = self.run_cli("report", "--list-profiles")
+        self.assertIn("alpha-only", listing)
+        self.run_cli("report", "Bad Name", error="Profile names use")
+        self.assertIn("Create", self.run_cli("report", "missing", error="No profile"))
+        self.run_cli("--host", "test", "report", error="report runs locally")
+
+    def test_weekly_lists_earlier_reports_and_caps_turns(self):
+        daily = Path(self.report("daily", "--date", "2026-11-30")["folder"])
+        (daily / "report.md").write_text("Daily summary\n")
+        weekly = self.report("weekly", "--date", "2026-11-30")
+        self.assertEqual(Path(weekly["folder"]).name, "2026-W49_weekly")
+        self.assertEqual(weekly["earlier_reports"], [str(daily / "report.md")])
+        capped = self.report("daily", "--date", "2026-11-30", "--max-turns", "1")
+        claude = next(item for item in capped["sessions"] if item["platform"] == "claude")
+        self.assertEqual((claude["turns"], claude["omitted_turns"]), (2, 1))
+        custom = self.report("daily", "--since", "2026-11-30", "--until", "2026-11-30")
+        self.assertEqual(custom["window"]["until"], "2026-12-01T00:00:00+07:00")
+        self.assertEqual(custom["totals"]["requests"], 4)
+        self.run_cli("report", "daily", "--date", "2026-11-30", "--since", "2026-11-29", error="not both")
+
+
+def stat_mode(path):
+    return path.stat().st_mode & 0o777
+
+
 if __name__ == "__main__":
     unittest.main()

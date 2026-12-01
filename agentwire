@@ -18,7 +18,7 @@ import subprocess
 import sys
 
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 PLATFORM_ALIASES = {"agy": "antigravity"}
 
@@ -466,7 +466,7 @@ def claude_emit(out, row, show_tools):
                 add(out, "tool_result", text_parts(block.get("content")), timestamp)
 
 
-def claude_messages(path, show_tools):
+def claude_messages(path, show_tools, cross_compactions=False):
     out = []
     entries = list(rows(path))
     linked = [row for row in entries if isinstance(row.get("uuid"), str)
@@ -498,8 +498,14 @@ def claude_messages(path, show_tools):
         while leaf and leaf["uuid"] not in seen:
             seen.add(leaf["uuid"])
             chain.append(leaf)
-            # logicalParentUuid crosses compaction; following it duplicates history.
-            leaf = by_id.get(leaf.get("parentUuid"))
+            # logicalParentUuid crosses compaction. read stops there, because the summary stands in for that
+            # history; report follows it so work from before a compaction still counts (it de-duplicates).
+            parent = by_id.get(leaf.get("parentUuid"))
+            if parent is None and cross_compactions and leaf.get("parentUuid") is None:
+                parent = by_id.get(leaf.get("logicalParentUuid"))
+                if parent is not None and parent["uuid"] in seen:
+                    parent = None  # Already on the chain: the compaction links back into copied history.
+            leaf = parent
         if leaf:
             raise ValueError("Cycle in Claude transcript parent links: " + str(path))
         entries = list(reversed(chain))
@@ -704,10 +710,12 @@ def antigravity_messages(path, show_tools):
     return out
 
 
-def read_session(info, show_tools, all_rollouts=False):
+def read_session(info, show_tools, all_rollouts=False, cross_compactions=False):
     path = Path(info["path"])
     if info["platform"] == "codex" and all_rollouts and info.get("paths"):
         return [message for item in info["paths"] for message in codex_messages(Path(item), show_tools)]
+    if info["platform"] == "claude" and cross_compactions:
+        return claude_messages(path, show_tools, cross_compactions=True)
     return {
         "claude": claude_messages,
         "codex": codex_messages,
@@ -1418,6 +1426,398 @@ def do_send(args):
         raise ValueError(Path(command[0]).name + " send failed (exit {})".format(result.returncode))
 
 
+# --- Reports: collect the sessions active in a period for an agent to summarise ---
+
+REPORT_PERIODS = ("day", "week", "month")
+REPORT_STYLES = ("standup", "narrative")
+REPORT_ROLES = ("user", "assistant", "agent", "error")
+REPORT_MAX_TURNS = {"day": 20, "week": 12, "month": 8}  # Turns per session, so longer periods stay readable.
+_PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+DEFAULT_PROFILES = {
+    "daily": ("day", "standup",
+              "What I worked on, what is still in progress, and anything blocked or waiting on someone. "
+              "Short enough to read out at a stand-up."),
+    "weekly": ("week", "standup",
+               "The week's main outcomes per project, what carries over to next week, and any risks or blockers."),
+    "monthly": ("month", "narrative",
+                "What changed this month per project: shipped work, decisions made, and themes worth remembering."),
+}
+
+
+def reports_dir():
+    return Path(os.environ.get("AGENTWIRE_REPORTS_DIR") or Path.home() / ".agentwire" / "reports").expanduser()
+
+
+def _private_dir(path):
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path, 0o700)
+    return path
+
+
+def _write_private(path, text):
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.chmod(path, 0o600)
+
+
+def profile_text(period, style, focus, include="", exclude=""):
+    return ("---\nperiod: {}\nstyle: {}\ninclude: {}\nexclude: {}\n---\n{}\n").format(
+        period, style, include, exclude, focus)
+
+
+def parse_profile(text, name):
+    meta, body = {}, text
+    if text.startswith("---\n"):
+        head, sep, rest = text[4:].partition("\n---\n")
+        if sep:
+            body = rest
+            for line in head.splitlines():
+                key, colon, value = line.partition(":")
+                if colon:
+                    meta[key.strip().lower()] = value.strip()
+    period = meta.get("period", "day")
+    style = meta.get("style", "standup")
+    if period not in REPORT_PERIODS:
+        raise ValueError("Profile {}: period must be one of {}".format(name, ", ".join(REPORT_PERIODS)))
+    if style not in REPORT_STYLES:
+        raise ValueError("Profile {}: style must be one of {}".format(name, ", ".join(REPORT_STYLES)))
+
+    def terms(key):
+        return [term.strip() for term in meta.get(key, "").split(",") if term.strip()]
+
+    return {"name": name, "period": period, "style": style, "include": terms("include"),
+            "exclude": terms("exclude"), "focus": body.strip()}
+
+
+def load_profile(name):
+    if not _PROFILE_NAME_RE.match(name):
+        raise ValueError("Profile names use lowercase letters, digits, '-' and '_'")
+    folder = _private_dir(reports_dir() / "profiles")
+    for default, (period, style, focus) in DEFAULT_PROFILES.items():
+        path = folder / (default + ".md")
+        if not path.exists():
+            _write_private(path, profile_text(period, style, focus))
+    path = folder / (name + ".md")
+    if not path.is_file():
+        known = sorted(item.stem for item in folder.glob("*.md"))
+        raise ValueError("No profile {!r}. Create {} (copy daily.md as a start); available: {}".format(
+            name, path, ", ".join(known)))
+    text = path.read_text(encoding="utf-8")
+    return parse_profile(text, name), text, path
+
+
+_FRACTION_RE = re.compile(r"(\.\d+)")
+
+
+def parse_timestamp(value):
+    if not isinstance(value, str) or not value:
+        return None
+    text = value.strip().replace("Z", "+00:00")
+    text = _FRACTION_RE.sub(lambda match: (match.group(1) + "000000")[:7], text, count=1)
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def _local_midnight(day):
+    return datetime(day.year, day.month, day.day).astimezone()
+
+
+def parse_report_date(value, now):
+    if value in (None, "", "today"):
+        return now.date()
+    if value == "yesterday":
+        return now.date().fromordinal(now.date().toordinal() - 1)
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").date()
+    except ValueError:
+        raise ValueError("--date must be YYYY-MM-DD, today or yesterday")
+
+
+def parse_bound(value, name, end=False):
+    """A date means local midnight (the next one for an inclusive end); a time without a zone is local."""
+    try:
+        if len(value) == 10:
+            day = datetime.strptime(value, "%Y-%m-%d").date()
+            return _local_midnight(day.fromordinal(day.toordinal() + 1) if end else day)
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise ValueError("{} must be a date (YYYY-MM-DD) or an ISO date and time".format(name))
+    return moment if moment.tzinfo else moment.astimezone()
+
+
+def report_window(period, args, now):
+    if args.since or args.until:
+        if args.date:
+            raise ValueError("Use --date, or --since/--until, not both")
+        if not args.since:
+            raise ValueError("--until needs --since")
+        since = parse_bound(args.since, "--since")
+        until = parse_bound(args.until, "--until", end=True) if args.until else now
+        label = "{}--{}".format(since.strftime("%Y-%m-%d"), until.strftime("%Y-%m-%d"))
+    else:
+        day = parse_report_date(args.date, now)
+        if period == "day":
+            start, end, label = day, day.fromordinal(day.toordinal() + 1), day.isoformat()
+        elif period == "week":
+            start = day.fromordinal(day.toordinal() - day.weekday())
+            end = start.fromordinal(start.toordinal() + 7)
+            year, week, _ = day.isocalendar()
+            label = "{}-W{:02d}".format(year, week)
+        else:
+            start = day.replace(day=1)
+            end = (start.replace(year=start.year + 1, month=1) if start.month == 12
+                   else start.replace(month=start.month + 1))
+            label = start.strftime("%Y-%m")
+        since, until = _local_midnight(start), min(_local_midnight(end), now)
+    if until <= since:
+        raise ValueError("The report window is empty (it starts in the future or --until is before --since)")
+    return since, until, label
+
+
+def session_context(info, desktop):
+    """Project folder and title for a session, from its transcript or Desktop metadata."""
+    known = desktop.get(info["id"], {})
+    cwd = info.get("cwd") or known.get("cwd")
+    if not cwd and info["platform"] == "claude":
+        for count, row in enumerate(rows(Path(info["path"]))):
+            if isinstance(row.get("cwd"), str) and row["cwd"]:
+                cwd = row["cwd"]
+                break
+            if count > 200:
+                break
+    return cwd, known.get("title")
+
+
+def _home_relative(path):
+    home = str(Path.home())
+    return "~" + path[len(home):] if path and (path == home or path.startswith(home + os.sep)) else path
+
+
+def _excerpt(text, limit):
+    text = re.sub(r"\s+", " ", text).strip()  # One line keeps the digest's bullets intact.
+    if len(text) <= limit:
+        return text, False
+    return text[:limit].rstrip() + " …", True
+
+
+def _project_matches(project, include, exclude):
+    lowered = (project or "").lower()
+    if include and not any(term.lower() in lowered for term in include):
+        return False
+    return not any(term.lower() in lowered for term in exclude)
+
+
+def collect_report(since, until, include, exclude, max_turns):
+    desktop = {}
+    for item in claude_desktop_sessions():
+        for ident in item["transcript_ids"]:
+            desktop[ident] = {"title": item.get("title"), "cwd": item.get("cwd")}
+    since_epoch = since.timestamp()
+    stamped = []
+    for path in files("all", False):
+        stamp = mtime(path)
+        if stamp is not None and stamp >= since_epoch:  # A file last written before the window has nothing in it.
+            stamped.append((stamp, path))
+    stamped.sort(key=lambda item: (-item[0], str(item[1])))
+    seen_sessions, seen_messages = set(), set()
+    sessions, skipped = [], Counter()
+    for _, path in stamped:
+        info = session(path)
+        if not info or info.get("subagent") or (info["platform"], info["id"]) in seen_sessions:
+            continue
+        seen_sessions.add((info["platform"], info["id"]))
+        cwd, title = session_context(info, desktop)
+        project = _home_relative(cwd) if cwd else "(project unknown)"
+        if not _project_matches(project, include, exclude):
+            skipped["outside_project_filter"] += 1
+            continue
+        try:
+            messages = read_session(info, False, cross_compactions=True)
+        except (OSError, ValueError):
+            skipped["unreadable"] += 1
+            continue
+        inside = []
+        for item in messages:
+            if item["role"] not in REPORT_ROLES:
+                continue
+            moment = parse_timestamp(item.get("timestamp"))
+            if moment is None or not since <= moment < until:
+                continue
+            # Rewinds and forks copy earlier history into a new transcript; count each message once.
+            key = (info["platform"], item["role"], item.get("timestamp"), item["text"])
+            if key in seen_messages:
+                skipped["duplicate_messages"] += 1
+                continue
+            seen_messages.add(key)
+            inside.append((moment, item))
+        if not inside:
+            continue
+        turns, counts = [], Counter(item["role"] for _, item in inside)
+        for moment, item in inside:
+            if item["role"] == "user" or not turns:
+                turns.append({"at": moment, "request": None, "reply": None, "agents": [], "errors": []})
+            turn = turns[-1]
+            if item["role"] == "user":
+                turn["request"] = item["text"]
+            elif item["role"] == "assistant":
+                turn["reply"] = item["text"]
+            elif item["role"] == "agent":
+                turn["agents"].append((item.get("name"), item["text"]))
+            else:
+                turn["errors"].append(item["text"])
+        if len(turns) <= max_turns:
+            shown = turns
+        else:  # Keep the first turn for context and the most recent ones.
+            shown = turns[:1] + (turns[-(max_turns - 1):] if max_turns > 1 else [])
+        sessions.append({
+            "platform": info["platform"], "id": info["id"], "path": info["path"], "project": project,
+            "title": title, "first": inside[0][0], "last": inside[-1][0],
+            "messages": {role: counts.get(role, 0) for role in REPORT_ROLES},
+            "turns": turns, "shown": shown, "omitted_turns": len(turns) - len(shown),
+        })
+    sessions.sort(key=lambda item: (item["project"], item["first"]))
+    return sessions, skipped
+
+
+def _clock(moment, multi_day):
+    local = moment.astimezone()
+    return local.strftime("%m-%d %H:%M" if multi_day else "%H:%M")
+
+
+def render_digest(profile, since, until, label, sessions, limits):
+    multi_day = (until - since).total_seconds() > 86400
+    projects = sorted({item["project"] for item in sessions})
+    requests = sum(item["messages"]["user"] for item in sessions)
+    lines = [
+        "# Digest: {} · {}".format(profile["name"], label),
+        "",
+        "Window: {} to {} (local time). Profile `{}`: period {}, style {}.".format(
+            since.strftime("%Y-%m-%d %H:%M %z"), until.strftime("%Y-%m-%d %H:%M %z"),
+            profile["name"], profile["period"], profile["style"]),
+        "{} sessions in {} projects, {} requests. Generated by agentwire {}.".format(
+            len(sessions), len(projects), requests, __version__),
+        "Excerpts are shortened; sources.json lists every session with its path. "
+        "Harness-injected context, notifications and subagents are left out.",
+    ]
+    truncated = False
+    for project in projects:
+        lines += ["", "## " + project]
+        for item in (entry for entry in sessions if entry["project"] == project):
+            head = "### {}:{}".format(item["platform"], item["id"])
+            if item["title"]:
+                head += " · " + item["title"]
+            requests = item["messages"]["user"]
+            head += " · {}–{} · {} request{}".format(
+                _clock(item["first"], multi_day), _clock(item["last"], multi_day), requests, "" if requests == 1 else "s")
+            lines += ["", head]
+            if item["omitted_turns"]:
+                lines.append("({} earlier turns in the window are omitted; the first is kept for context.)".format(
+                    item["omitted_turns"]))
+            for turn in item["shown"]:
+                if turn["request"] is not None:
+                    text, cut = _excerpt(turn["request"], limits["request"])
+                    lines.append("- {} **user**: {}".format(_clock(turn["at"], multi_day), text))
+                else:
+                    lines.append("- {} (continuing an earlier request)".format(_clock(turn["at"], multi_day)))
+                    cut = False
+                truncated = truncated or cut
+                for name, said in turn["agents"][:2]:
+                    text, cut = _excerpt(said, limits["agent"])
+                    truncated = truncated or cut
+                    lines.append("  - **agent{}**: {}".format(" " + name if name else "", text))
+                if len(turn["agents"]) > 2:
+                    lines.append("  - ({} more messages between agents)".format(len(turn["agents"]) - 2))
+                if turn["reply"]:
+                    text, cut = _excerpt(turn["reply"], limits["reply"])
+                    truncated = truncated or cut
+                    lines.append("  - **reply**: {}".format(text))
+                for error in turn["errors"]:
+                    text, _ = _excerpt(error, 200)
+                    lines.append("  - **error**: {}".format(text))
+    if not sessions:
+        lines += ["", "No session had messages in this window."]
+    return "\n".join(lines) + "\n", truncated
+
+
+def earlier_reports(folder_root, since, until, current):
+    found = []
+    if not folder_root.is_dir():
+        return found
+    for entry in sorted(folder_root.iterdir()):
+        sources = entry / "sources.json"
+        if entry == current or not (entry / "report.md").is_file() or not sources.is_file():
+            continue
+        try:
+            window = json.loads(sources.read_text(encoding="utf-8")).get("window", {})
+        except (OSError, ValueError):
+            continue
+        start, end = parse_timestamp(window.get("since")), parse_timestamp(window.get("until"))
+        if start and end and since <= start and end <= until and (end - start) < (until - since):
+            found.append(str(entry / "report.md"))
+    return found
+
+
+def do_report(args):
+    if args.list_profiles:
+        load_profile("daily")
+        for path in sorted((reports_dir() / "profiles").glob("*.md")):
+            profile = parse_profile(path.read_text(encoding="utf-8"), path.stem)
+            print("{:16s} {:6s} {:9s} {}".format(profile["name"], profile["period"], profile["style"], path))
+        return
+    profile, raw_profile, profile_path = load_profile(args.profile)
+    max_turns = args.max_turns or REPORT_MAX_TURNS[profile["period"]]
+    if max_turns < 1:
+        raise ValueError("--max-turns must be positive")
+    now = datetime.now().astimezone()
+    since, until, label = report_window(profile["period"], args, now)
+    include = profile["include"] + (args.project or [])
+    exclude = profile["exclude"] + (args.exclude_project or [])
+    limits = {"request": 400, "reply": 500, "agent": 160}
+    sessions, skipped = collect_report(since, until, include, exclude, max_turns)
+    root = _private_dir(reports_dir())
+    folder = _private_dir(Path(args.out).expanduser() if args.out else root / "{}_{}".format(label, profile["name"]))
+    digest, truncated = render_digest(profile, since, until, label, sessions, limits)
+    sources = {
+        "agentwire_version": __version__,
+        "generated_at": now.isoformat(timespec="seconds"),
+        "profile": {"name": profile["name"], "path": str(profile_path), "period": profile["period"],
+                    "style": profile["style"]},
+        "window": {"since": since.isoformat(timespec="seconds"), "until": until.isoformat(timespec="seconds"),
+                   "label": label},
+        "filters": {"include_projects": include, "exclude_projects": exclude},
+        "limits": dict(limits, max_turns=max_turns),
+        "excerpts_truncated": truncated,
+        "totals": {"sessions": len(sessions), "projects": len({item["project"] for item in sessions}),
+                   "requests": sum(item["messages"]["user"] for item in sessions)},
+        "skipped": dict(skipped),
+        "earlier_reports": earlier_reports(root, since, until, folder),
+        "sessions": [{
+            "platform": item["platform"], "id": item["id"], "path": item["path"], "project": item["project"],
+            "title": item["title"], "first": item["first"].isoformat(timespec="seconds"),
+            "last": item["last"].isoformat(timespec="seconds"), "messages": item["messages"],
+            "turns": len(item["turns"]), "omitted_turns": item["omitted_turns"],
+        } for item in sessions],
+    }
+    _write_private(folder / "digest.md", digest)
+    _write_private(folder / "sources.json", json.dumps(sources, ensure_ascii=False, indent=2) + "\n")
+    _write_private(folder / "profile.md", raw_profile)
+    if args.json:
+        print(json.dumps(dict(sources, folder=str(folder)), ensure_ascii=False, indent=2))
+        return
+    print("Report folder: " + str(folder))
+    print("Window: {} to {} · profile {} ({}, {})".format(
+        since.strftime("%Y-%m-%d %H:%M"), until.strftime("%Y-%m-%d %H:%M %z"),
+        profile["name"], profile["period"], profile["style"]))
+    print("{sessions} sessions in {projects} projects, {requests} requests".format(**sources["totals"]))
+    if sources["earlier_reports"]:
+        print("Earlier reports in this window: {}".format(len(sources["earlier_reports"])))
+    print("Next: write report.md in that folder from digest.md, following profile.md.")
+
+
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--version", action="version", version="agentwire " + __version__)
@@ -1452,6 +1852,19 @@ def parser():
                          help="Codex: queue; Pi: auto, queue (follow-up), steer, or prompt; Antigravity: omitted")
     commands.add_parser("antigravity-bridge", help="Run local Unix socket bridge for sending to Antigravity sessions")
     commands.add_parser("install-antigravity-sidecar", help="Write Antigravity sidecar config for the AgentWire bridge")
+    report = commands.add_parser("report", help="Collect the sessions active in a period into a report folder for an agent to summarise")
+    report.add_argument("profile", nargs="?", default="daily",
+                        help="Profile name: daily, weekly, monthly or your own (default: daily)")
+    report.add_argument("--date", help="A day inside the period: YYYY-MM-DD, today or yesterday (default: today)")
+    report.add_argument("--since", help="Start of a custom window (YYYY-MM-DD or ISO date and time)")
+    report.add_argument("--until", help="End of a custom window, inclusive for a date (default: now)")
+    report.add_argument("--project", action="append", help="Only projects whose folder contains this text (repeatable)")
+    report.add_argument("--exclude-project", action="append", help="Leave out projects whose folder contains this text")
+    report.add_argument("--max-turns", type=int,
+                        help="Turns shown per session (default: 20 for a day, 12 for a week, 8 for a month)")
+    report.add_argument("--out", help="Write the run folder here instead of under the reports folder")
+    report.add_argument("--list-profiles", action="store_true", help="List the report profiles and exit")
+    report.add_argument("--json", action="store_true")
     skill_cmd = commands.add_parser("install-skill", help="Install the bundled AgentWire skill for detected coding agents")
     skill_cmd.add_argument("--agent", action="append",
                            help="Target agent(s): claude, codex, antigravity/agy, agents (repeatable or comma-separated); default auto-detects installed agents/folders")
@@ -1493,6 +1906,8 @@ def main():
             raise ValueError("install-antigravity-sidecar must run locally on the host running Antigravity")
         if args.command == "install-skill":
             raise ValueError("install-skill must run locally from an agentwire checkout")
+        if args.command == "report":
+            raise ValueError("report runs locally for now; run it on the machine whose sessions you want")
         host = args.host
         args.host = None
         return run_remote(host, args)
@@ -1510,6 +1925,8 @@ def main():
         do_install_antigravity_sidecar(args)
     elif args.command == "install-skill":
         do_install_skill(args)
+    elif args.command == "report":
+        do_report(args)
     return 0
 
 
