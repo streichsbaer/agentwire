@@ -542,6 +542,26 @@ def codex_emit_user(out, content, timestamp):
     add(out, "user", "\n\n".join(human), timestamp)
 
 
+# Codex wraps inter-agent messages in a plain-text header; the payload after it is often stored
+# only as encrypted_content, leaving nothing readable.
+_CODEX_AGENT_HEADER_RE = re.compile(r"\AMessage Type: (\w+)\nTask name: [^\n]*\nSender: [^\n]*\nPayload:[ \t]*\n?")
+CODEX_ENCRYPTED_MESSAGE = "(message content is encrypted)"
+
+
+def codex_agent_text(content):
+    text = text_parts(content)
+    match = _CODEX_AGENT_HEADER_RE.match(text)
+    if not match:
+        return text
+    body = text[match.end():].strip()
+    kind = match.group(1).replace("_", " ").lower()
+    if not body:
+        encrypted = isinstance(content, list) and any(
+            isinstance(part, dict) and part.get("type") == "encrypted_content" for part in content)
+        return CODEX_ENCRYPTED_MESSAGE if encrypted else ""
+    return body if kind == "message" else "[{}] {}".format(kind, body)
+
+
 def codex_messages(path, show_tools):
     out = []
     raw = Counter()
@@ -567,7 +587,7 @@ def codex_messages(path, show_tools):
             elif payload.get("type") == "agent_message":
                 author, recipient = payload.get("author"), payload.get("recipient")
                 label = " -> ".join(value for value in (author, recipient) if isinstance(value, str) and value)
-                add(out, "agent", text_parts(payload.get("content")), row.get("timestamp"), label or None,
+                add(out, "agent", codex_agent_text(payload.get("content")), row.get("timestamp"), label or None,
                     "agent_message")
                 continue
             elif show_tools and payload.get("type") in ("function_call", "custom_tool_call"):
@@ -1578,8 +1598,36 @@ def report_window(period, args, now):
     return since, until, label
 
 
+def antigravity_conversations():
+    """Workspace folder and title per Antigravity conversation, from its summaries database (read-only)."""
+    import sqlite3
+    from urllib.parse import unquote, urlparse
+    found = {}
+    for root in antigravity_roots():
+        database = root.parent / "conversation_summaries.db"
+        if not database.is_file():
+            continue
+        try:
+            connection = sqlite3.connect("file:{}?mode=ro".format(database), uri=True, timeout=1)
+            try:
+                records = connection.execute(
+                    "SELECT conversation_id, workspace_uris, title FROM conversation_summaries").fetchall()
+            finally:
+                connection.close()
+        except sqlite3.Error:
+            continue  # Locked, missing table or a newer schema: reports fall back to an unknown project.
+        for ident, uris, title in records:
+            try:
+                first = next(iter(json.loads(uris or "[]")), None)
+            except (TypeError, ValueError):
+                first = None
+            cwd = unquote(urlparse(first).path) if isinstance(first, str) and first.startswith("file://") else None
+            found[ident] = {"cwd": cwd, "title": title or None}
+    return found
+
+
 def session_context(info, desktop):
-    """Project folder and title for a session, from its transcript or Desktop metadata."""
+    """Project folder and title for a session, from its transcript or app metadata."""
     known = desktop.get(info["id"], {})
     cwd = info.get("cwd") or known.get("cwd")
     if not cwd and info["platform"] == "claude":
@@ -1612,7 +1660,7 @@ def _project_matches(project, include, exclude):
 
 
 def collect_report(since, until, include, exclude, max_turns):
-    desktop = {}
+    desktop = antigravity_conversations()  # Conversation IDs and Claude transcript IDs do not collide.
     for item in claude_desktop_sessions():
         for ident in item["transcript_ids"]:
             desktop[ident] = {"title": item.get("title"), "cwd": item.get("cwd")}
@@ -1642,7 +1690,7 @@ def collect_report(since, until, include, exclude, max_turns):
             continue
         inside = []
         for item in messages:
-            if item["role"] not in REPORT_ROLES:
+            if item["role"] not in REPORT_ROLES or item["text"] == CODEX_ENCRYPTED_MESSAGE:
                 continue
             moment = parse_timestamp(item.get("timestamp"))
             if moment is None or not since <= moment < until:

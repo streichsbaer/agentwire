@@ -820,6 +820,13 @@ class AttributionTest(unittest.TestCase):
             {"type": "response_item", "payload": {"type": "agent_message", "author": "/root/review",
                                                    "recipient": "/root", "content": [
                 {"type": "input_text", "text": "review done"}, {"type": "encrypted_content"}]}},
+            {"type": "response_item", "payload": {"type": "agent_message", "author": "/root/spec", "recipient": "/root",
+                                                   "content": [
+                {"type": "input_text", "text": "Message Type: MESSAGE\nTask name: /root\nSender: /root/spec\nPayload:\n"},
+                {"type": "encrypted_content"}]}},
+            {"type": "response_item", "payload": {"type": "agent_message", "author": "/root/spec", "recipient": "/root",
+                                                   "content": [{"type": "input_text", "text":
+                "Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/spec\nPayload:\nNo findings."}]}},
             {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [
                 {"type": "output_text", "text": "answer"}]}},
         ])
@@ -833,9 +840,11 @@ class AttributionTest(unittest.TestCase):
         messages = self.read("codex:main-id", "--all")
         self.assertEqual([(m["role"], m.get("name")) for m in messages], [
             ("context", None), ("context", None), ("user", None), ("agent", "/root/review -> /root"),
-            ("assistant", None)])
+            ("agent", "/root/spec -> /root"), ("agent", "/root/spec -> /root"), ("assistant", None)])
         self.assertEqual(messages[2]["text"], "why does <environment_context> show up?")
         self.assertEqual(messages[3]["text"], "review done")
+        self.assertEqual(messages[4]["text"], "(message content is encrypted)")
+        self.assertEqual(messages[5]["text"], "[final answer] No findings.")
         listed = {item["id"] for item in json.loads(self.run_cli("list", "--platform", "codex", "--json"))}
         self.assertEqual(listed, {"main-id", "fork-id"})  # A human fork is not a subagent.
         listed_all = json.loads(self.run_cli("list", "--platform", "codex", "--all", "--json"))
@@ -1175,6 +1184,10 @@ class ReportTest(unittest.TestCase):
             dict(meta, payload={"id": "codex-main", "cwd": "/work/beta"}),
             {"timestamp": "2026-11-30T03:00:00.000Z", "type": "response_item",
              "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "fix the bug"}]}},
+            {"timestamp": "2026-11-30T03:05:00.000Z", "type": "response_item",
+             "payload": {"type": "agent_message", "author": "/root/x", "recipient": "/root", "content": [
+                 {"type": "input_text", "text": "Message Type: MESSAGE\nTask name: /root\nSender: /root/x\nPayload:\n"},
+                 {"type": "encrypted_content"}]}},
             {"timestamp": "2026-11-30T03:10:00.000Z", "type": "response_item",
              "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "fixed"}]}},
         ])
@@ -1213,6 +1226,8 @@ class ReportTest(unittest.TestCase):
         for expected in ("plan the release", "release planned", "ship it", "fix the bug", "write the docs"):
             self.assertIn(expected, digest)
         self.assertEqual(digest.count("plan the release"), 1)
+        self.assertNotIn("encrypted", digest)
+        self.assertNotIn("Message Type", digest)
         for absent in ("before the window", "context-marker", "summary of earlier work", "subagent work"):
             self.assertNotIn(absent, digest)
         # read still starts at the compaction summary; only report crosses it.
@@ -1240,6 +1255,28 @@ class ReportTest(unittest.TestCase):
         self.run_cli("report", "Bad Name", error="Profile names use")
         self.assertIn("Create", self.run_cli("report", "missing", error="No profile"))
         self.run_cli("--host", "test", "report", error="report runs locally")
+
+    def test_antigravity_project_and_title_from_summaries(self):
+        import sqlite3
+        home = self.home / "agy"
+        self.env["ANTIGRAVITY_HOME"] = str(home)
+        write_jsonl(home / "brain/conv-1/.system_generated/logs/transcript_full.jsonl", [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+             "created_at": "2026-11-30T04:00:00Z", "content": "<USER_REQUEST>\nreview the diff\n</USER_REQUEST>"},
+        ])
+        connection = sqlite3.connect(str(home / "conversation_summaries.db"))
+        connection.execute("CREATE TABLE conversation_summaries (conversation_id text, title text, workspace_uris text)")
+        connection.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+                           ("conv-1", "Diff review", '["file:///work/delta%20one"]'))
+        connection.commit()
+        connection.close()
+        data = self.report("daily", "--date", "2026-11-30")
+        agy = next(item for item in data["sessions"] if item["platform"] == "antigravity")
+        self.assertEqual((agy["project"], agy["title"]), ("/work/delta one", "Diff review"))
+        (home / "conversation_summaries.db").write_text("not a database")
+        broken = self.report("daily", "--date", "2026-11-30")
+        agy = next(item for item in broken["sessions"] if item["platform"] == "antigravity")
+        self.assertEqual(agy["project"], "(project unknown)")
 
     def test_weekly_lists_earlier_reports_and_caps_turns(self):
         daily = Path(self.report("daily", "--date", "2026-11-30")["folder"])
