@@ -15,15 +15,31 @@ Antigravity (`agy`) sessions locally or over SSH (`--host`).
 
 ## Check Availability
 
-Check whether `agentwire` is on `PATH` before invoking it:
+This skill expects AgentWire 0.2.0 or newer; the roles below depend on it. Check first:
 
 ```sh
-command -v agentwire
+command -v agentwire && agentwire --version
 ```
 
-If it is not on `PATH`, check `~/.local/bin/agentwire` or use the explicit path to
-the `agentwire` script provided by the user. (Users can install the binary link
-with `agentwire install-skill --link-bin`.)
+If it is not on `PATH`, try `~/.local/bin/agentwire` or a path the user gave you.
+
+If AgentWire is missing or older than 0.2.0, tell the user and propose installing it
+from https://github.com/streichsbaer/agentwire. Wait for their yes; never install it
+unasked. It needs Python 3.9 or newer and nothing else. Either:
+
+```sh
+# CLI plus this skill for each detected agent, pinned to a release
+git clone --branch v0.2.1 https://github.com/streichsbaer/agentwire.git
+cd agentwire
+./agentwire install-skill --dry-run
+./agentwire install-skill --symlink --link-bin
+
+# or the CLI alone (compare its SHA-256 with the release notes)
+mkdir -p ~/.local/bin
+curl -fsSL -o ~/.local/bin/agentwire https://raw.githubusercontent.com/streichsbaer/agentwire/v0.2.1/agentwire
+chmod +x ~/.local/bin/agentwire
+shasum -a 256 ~/.local/bin/agentwire
+```
 
 ## Session ID Formats
 
@@ -88,6 +104,8 @@ agentwire --host my-mac send codex:<ID> 'Please check the failing test'
 
 ## Safety & Output Rules
 
+- Transcripts can hold secrets and private conversations. Quote only what the task needs, and never send
+  transcript content to another service.
 - Never edit transcript `.jsonl` files directly.
 - Never run `send` unless the user explicitly asked you to message another session.
 - Summarize what the other session did or reported concisely unless the user asks for raw output.
